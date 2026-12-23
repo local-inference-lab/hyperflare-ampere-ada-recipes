@@ -11,7 +11,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build nasm protobuf-compiler libssl-dev liburing-dev
       - name: Install Python and dependencies
+        env:
+          FLASHINFER_BUILD_NO_PIP: "1"
         run: uv sync --extra test
       - name: Run offline CPU tests
         env:
