@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Muse Glimmer gated GQA-16:1 attention backed by FlashInfer FA2 and Humming linear ops."""
+"""Muse Glimmer gated GQA-16:1 attention backed by FlashInfer FA2 and Humming/EXL3 linear ops."""
 
 from __future__ import annotations
 
@@ -11,6 +11,11 @@ import torch
 
 from ignition.preparation.persistent import persistent_copy
 
+from hyperflare_ampere_ada_recipes.components.exl3 import (
+    EXL3LinearWeight,
+    Exl3Scratch,
+    PreparedExl3Linear,
+)
 from hyperflare_ampere_ada_recipes.components.flashinfer_attention import (
     FlashInferFA2PagedAttention,
     FlashInferFA2Workspace,
@@ -28,15 +33,34 @@ from .pool import resolve_kv_dtype
 
 
 def _resolve_linear(
-    weight: PreparedHummingLinear | HummingLinearWeight,
+    weight: PreparedHummingLinear | HummingLinearWeight | PreparedExl3Linear | EXL3LinearWeight,
     *,
     device: torch.device,
     locks: torch.Tensor | None,
     warmup_tokens: int,
-) -> PreparedHummingLinear:
-    if isinstance(weight, PreparedHummingLinear):
+    exl3_scratch: Exl3Scratch | None = None,
+) -> PreparedHummingLinear | PreparedExl3Linear:
+    if isinstance(weight, (PreparedHummingLinear, PreparedExl3Linear)):
         return weight
+    if isinstance(weight, EXL3LinearWeight):
+        return PreparedExl3Linear(
+            weight,
+            device=device,
+            scratch=exl3_scratch,
+            warmup_tokens=warmup_tokens,
+        )
     return prepare_linear(weight, device=device, locks=locks, warmup_tokens=warmup_tokens)
+
+
+def _run_linear(
+    linear: PreparedHummingLinear | PreparedExl3Linear,
+    source: torch.Tensor,
+    output: torch.Tensor,
+    exl3_scratch: Exl3Scratch | None,
+) -> torch.Tensor:
+    if isinstance(linear, PreparedExl3Linear):
+        return linear(source, output=output, scratch=exl3_scratch)
+    return linear(source, output=output)
 
 
 @dataclass(frozen=True)
@@ -141,6 +165,7 @@ class PreparedAttention(torch.nn.Module):
         mode: str,
         locks: torch.Tensor | None = None,
         attention: FlashInferFA2PagedAttention | None = None,
+        exl3_scratch: Exl3Scratch | None = None,
     ) -> None:
         super().__init__()
         if mode not in ("prefill", "decode"):
@@ -149,24 +174,39 @@ class PreparedAttention(torch.nn.Module):
         self.mode = mode
         self.geometry = config.attention(layer)
         self.scratch = scratch
+        self.exl3_scratch = exl3_scratch
         self.kv_dtype = pool.kv_dtype
         self._active_metadata = None
         device = scratch.output.device
 
         warmup_tokens = int(scratch.output.shape[0])
-        if isinstance(weights.qkv, (PreparedHummingLinear, HummingLinearWeight)):
+        if isinstance(weights.qkv, (PreparedHummingLinear, HummingLinearWeight, PreparedExl3Linear, EXL3LinearWeight)):
             self.qkv_fused = _resolve_linear(
-                weights.qkv, device=device, locks=locks, warmup_tokens=warmup_tokens
+                weights.qkv,
+                device=device,
+                locks=locks,
+                warmup_tokens=warmup_tokens,
+                exl3_scratch=exl3_scratch,
             )
             self.qkv_split = None
         else:
             self.qkv_fused = None
             self.qkv_split = tuple(
-                _resolve_linear(part, device=device, locks=locks, warmup_tokens=warmup_tokens)
+                _resolve_linear(
+                    part,
+                    device=device,
+                    locks=locks,
+                    warmup_tokens=warmup_tokens,
+                    exl3_scratch=exl3_scratch,
+                )
                 for part in weights.qkv
             )
         self.o_proj = _resolve_linear(
-            weights.output, device=device, locks=locks, warmup_tokens=warmup_tokens
+            weights.output,
+            device=device,
+            locks=locks,
+            warmup_tokens=warmup_tokens,
+            exl3_scratch=exl3_scratch,
         )
 
         geometry = self.geometry
@@ -254,7 +294,7 @@ class PreparedAttention(torch.nn.Module):
         tokens = flat.shape[0]
 
         if self.qkv_fused is not None:
-            projected = self.qkv_fused(flat, output=self.scratch.projected[:tokens])
+            projected = _run_linear(self.qkv_fused, flat, self.scratch.projected[:tokens], self.exl3_scratch)
             q, k, v, gate = projected.split(
                 (
                     a.heads * a.key_dim,
@@ -266,10 +306,10 @@ class PreparedAttention(torch.nn.Module):
             )
         else:
             q_proj, k_proj, v_proj, gate_proj = self.qkv_split
-            q = q_proj(flat, output=self.scratch.q_slice[:tokens])
-            k = k_proj(flat, output=self.scratch.k_slice[:tokens])
-            v = v_proj(flat, output=self.scratch.v_slice[:tokens])
-            gate = gate_proj(flat, output=self.scratch.gate_slice[:tokens])
+            q = _run_linear(q_proj, flat, self.scratch.q_slice[:tokens], self.exl3_scratch)
+            k = _run_linear(k_proj, flat, self.scratch.k_slice[:tokens], self.exl3_scratch)
+            v = _run_linear(v_proj, flat, self.scratch.v_slice[:tokens], self.exl3_scratch)
+            gate = _run_linear(gate_proj, flat, self.scratch.gate_slice[:tokens], self.exl3_scratch)
 
         q = self.qk_norm(q.view(tokens, a.heads, a.key_dim)) * self.query_factor
         k = self.qk_norm(k.view(tokens, a.kv_heads, a.key_dim))
@@ -327,5 +367,5 @@ class PreparedAttention(torch.nn.Module):
             commit_window(self.value_cache, v, m.state_rows[0], m.starts[0], m.lengths[0])
 
         gated = (attended * torch.sigmoid(gate.view_as(attended))).flatten(1).contiguous()
-        out = self.o_proj(gated, output=self.scratch.output[:tokens])
+        out = _run_linear(self.o_proj, gated, self.scratch.output[:tokens], self.exl3_scratch)
         return out.view_as(hidden_states), None

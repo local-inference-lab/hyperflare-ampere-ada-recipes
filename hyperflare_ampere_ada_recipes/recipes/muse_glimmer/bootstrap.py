@@ -29,10 +29,7 @@ from ignition.preparation.rebuild_manifest import declare_weights
 from ignition.preparation.scratch import GraphBufferPool
 from ignition.progress import phase
 
-from hyperflare_ampere_ada_recipes.components.capabilities import (
-    require_ampere_or_ada,
-    supports_native_fp8,
-)
+from hyperflare_ampere_ada_recipes.components.capabilities import require_ampere_or_ada
 from hyperflare_ampere_ada_recipes.components.flashinfer_attention import (
     FlashInferFA2PagedAttention,
     FlashInferFA2Workspace,
@@ -46,7 +43,7 @@ from hyperflare_ampere_ada_recipes.components.paged_runtime import (
     PreparedResume,
     SingleGpuSession,
 )
-from .config import PAGE_TOKENS
+from .config import ModelConfig, PAGE_TOKENS
 from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch, SoftcappedHeadProjection
 from .frontend import prepare_frontend, runtime_assets
@@ -67,6 +64,10 @@ class PreparationConfig(BasePreparationConfig):
     @property
     def kv_cache_dtype(self) -> str:
         return self.parameters.kv_cache_dtype.dtype
+
+    @property
+    def host_embed(self) -> bool:
+        return bool(self.parameters.host_embed)
 
     def __post_init__(self) -> None:
         if not isinstance(self.parameters, MuseGlimmerParameters):
@@ -95,24 +96,24 @@ def prepare(
     snapshot = Path(snapshot).resolve()
     device = torch.device("cuda", config.devices[0])
     torch.cuda.set_device(device)
-    capability = require_ampere_or_ada(
+    require_ampere_or_ada(
         torch.cuda.get_device_capability(device),
         context="Muse Glimmer Ampere/Ada preparation",
     )
     kv_dtype = resolve_kv_dtype(config.kv_cache_dtype)
-    if kv_dtype == torch.float8_e4m3fn and not supports_native_fp8(capability):
-        raise ValueError(
-            f"--kv-cache-dtype fp8 requires Ada SM89, got Ampere SM{capability[0]}{capability[1]}"
-        )
     kv_dtype_name = "fp8" if kv_dtype == torch.float8_e4m3fn else "bf16"
 
     with capture_capabilities(config.preparation_capabilities):
         with phase(progress, "Inspect checkpoint"):
             manifest = inspect_indexed_checkpoint(snapshot)
             headers = [s.header_sha256 for s in manifest.shards]
+            ckpt_config = ModelConfig.load(manifest.metadata_path)
 
-        shared_locks = persistent_empty((_DEFAULT_HUMMING_LOCK_ELEMENTS,), torch.int32, device)
-        shared_locks.zero_()
+        shared_locks = (
+            None
+            if ckpt_config.weights_format == "exl3"
+            else persistent_empty((_DEFAULT_HUMMING_LOCK_ELEMENTS,), torch.int32, device).zero_()
+        )
 
         with phase(progress, "Load model weights"):
             weights = ModelWeights.load(
@@ -121,6 +122,7 @@ def prepare(
                 locks=shared_locks,
                 progress=progress,
                 core_storage=core_storage,
+                host_embed=config.host_embed,
             )
         del manifest
         release_unused()
@@ -136,6 +138,7 @@ def prepare(
         pages = (config.prefill_chunk_size + PAGE_TOKENS - 1) // PAGE_TOKENS + 2 * slots
         total_memory = torch.cuda.mem_get_info(device)[1]
         fused_projections = weights.config.weights_format == "int4"
+        is_exl3 = weights.config.weights_format == "exl3"
 
         with phase(progress, "Allocate model state"):
             pool = ContinuationPool.allocate(
@@ -172,6 +175,7 @@ def prepare(
                 buffers=graph_buffers.cursor(),
                 fused=fused_projections,
                 include_window=True,
+                exl3=is_exl3,
             )
             decode_storage = Scratch.allocate(
                 weights.config,
@@ -182,6 +186,7 @@ def prepare(
                 buffers=graph_buffers.cursor(),
                 fused=fused_projections,
                 include_window=False,
+                exl3=is_exl3,
             )
             buffers = dict(
                 inputs.buffers(),
@@ -204,6 +209,7 @@ def prepare(
                     weights_format=weights.config.weights_format,
                     headers=headers,
                     kv_dtype=kv_dtype_name,
+                    host_embed=config.host_embed,
                     contract="muse-glimmer.ampere-ada.text.v1",
                 ),
                 sort_keys=True,
@@ -351,6 +357,7 @@ def prepare(
                     resume_logits,
                     output_multiplier=float(c["output_multiplier"]),
                     softcap=float(c["final_logit_softcapping"]),
+                    exl3_scratch=decode_storage.exl3_scratch,
                 )
                 forwards[resume_name] = PreparedResume(
                     requests,
@@ -446,7 +453,7 @@ def prepare(
             world_size=1,
             device=config.devices[0],
             weights_bytes=weights.allocated_bytes,
-            mapped_host_bytes=0,
+            mapped_host_bytes=weights.mapped_host_bytes,
             offloaded_bytes=0,
             continuation_bytes=pool.backing.nbytes,
             state_rows=state_rows,
@@ -474,7 +481,7 @@ def prepare(
             graph_buffers.chunks,
             private_buffers.chunks,
             fa2_workspace.scratch_tensors(),
-            shared_locks,
+            *([] if shared_locks is None else [shared_locks]),
             [getattr(op.wrapper, "_kv_lens_buffer", None) for op in fa2_ops],
         ]
         return PreparedModel(
@@ -488,25 +495,29 @@ def prepare(
             server_config=server_config,
             memory_report=memory,
             export_zero_ranges=(*storage_ranges(disposable), *completion.zero_ranges()),
-            resources=(
-                weights,
-                pool,
-                requests,
-                inputs,
-                admission,
-                commands,
-                fa2_workspace,
-                tuple(fa2_ops),
-                shared_locks,
-                forwards,
-                prefill_storage,
-                decode_storage,
-                metadata,
-                compiled,
-                stream,
-                graph_pool,
-                graph_buffers,
-                private_buffers,
+            resources=tuple(
+                item
+                for item in (
+                    weights,
+                    pool,
+                    requests,
+                    inputs,
+                    admission,
+                    commands,
+                    fa2_workspace,
+                    tuple(fa2_ops),
+                    shared_locks,
+                    forwards,
+                    prefill_storage,
+                    decode_storage,
+                    metadata,
+                    compiled,
+                    stream,
+                    graph_pool,
+                    graph_buffers,
+                    private_buffers,
+                )
+                if item is not None
             ),
-            close_resources=(),
+            close_resources=weights.host_resources,
         )

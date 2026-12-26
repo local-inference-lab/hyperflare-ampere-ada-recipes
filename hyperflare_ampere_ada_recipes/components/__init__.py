@@ -19,12 +19,26 @@ from .capabilities import (
     sm_version,
     supports_native_fp8,
 )
+from .exl3 import (
+    EXL3_DENSE_BITS,
+    EXL3LinearWeight,
+    Exl3Scratch,
+    PreparedExl3Linear,
+    exl3_bits_from_trellis,
+    is_exl3_quantization,
+)
 
 __all__ = [
     "ADA_CAPABILITIES",
     "AMPERE_ADA_CAPABILITIES",
     "AMPERE_CAPABILITIES",
+    "EXL3_DENSE_BITS",
+    "EXL3LinearWeight",
+    "Exl3Scratch",
+    "PreparedExl3Linear",
+    "exl3_bits_from_trellis",
     "is_ampere_or_ada",
+    "is_exl3_quantization",
     "normalize_capability",
     "require_ampere_or_ada",
     "sm_version",

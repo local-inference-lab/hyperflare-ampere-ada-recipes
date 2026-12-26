@@ -16,12 +16,12 @@ from typing import Any, ClassVar
 from ignition.errors import UsageError
 from ignition.parameters import ParameterContext, ParameterGroup, ParameterScope, param
 
-from .components.capabilities import ADA_CAPABILITIES
+from .components.capabilities import AMPERE_ADA_CAPABILITIES
 
 
 @dataclass(frozen=True)
 class KvCacheDtypeParameters(ParameterGroup):
-    """KV cache precision selector for Ampere (BF16) and Ada (BF16 or FP8)."""
+    """KV cache precision selector (BF16 or FP8) for Ampere (SM80/SM86) and Ada (SM89)."""
 
     default_group: ClassVar[str | None] = "memory options"
 
@@ -31,7 +31,7 @@ class KvCacheDtypeParameters(ParameterGroup):
         choices=("bf16", "fp8"),
         scope=ParameterScope.COMBINE,
         default_label="bf16",
-        help="KV cache precision (bf16 on SM80/SM86/SM89; fp8 requires Ada SM89)",
+        help="KV cache precision (bf16 or fp8 on SM80/SM86/SM89 via FlashInfer FA2)",
         status_label=lambda v: f"KV {v}",
     )
     supported_dtypes: tuple[str, ...] = ("bf16", "fp8")
@@ -43,9 +43,9 @@ class KvCacheDtypeParameters(ParameterGroup):
                 f"--kv-cache-dtype {self.dtype!r} is not supported; expected one of {self.supported_dtypes}"
             )
         if self.dtype == "fp8" and context.gpus:
-            if not all(gpu.capability in ADA_CAPABILITIES for gpu in context.gpus):
+            if not all(gpu.capability in AMPERE_ADA_CAPABILITIES for gpu in context.gpus):
                 raise UsageError(
-                    "--kv-cache-dtype fp8 requires Ada SM89 (Ampere SM80/SM86 uses bf16)"
+                    "--kv-cache-dtype fp8 requires Ampere or Ada (SM80, SM86, or SM89)"
                 )
 
     def adjust_rank_costs(self, costs: Any, context: ParameterContext) -> Any:

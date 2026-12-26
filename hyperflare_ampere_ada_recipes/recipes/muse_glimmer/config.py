@@ -13,9 +13,12 @@ from pathlib import Path
 
 from ignition.preparation.quantization import quantized_layers
 
+from hyperflare_ampere_ada_recipes.components.exl3 import is_exl3_quantization
+
 PAGE_TOKENS = 128
 PREFIX = "model.language_model"
-WEIGHTS_FORMATS = ("int4", "nvfp4")
+WEIGHTS_FORMATS = ("int4", "nvfp4", "exl3")
+_SUPPORTED_EXL3_CODEBOOKS = frozenset({"mul1", "mcg", "default"})
 
 
 @dataclass(frozen=True)
@@ -41,7 +44,18 @@ class ModelConfig:
 
     @classmethod
     def load(cls, snapshot: str | Path) -> ModelConfig:
-        return cls.from_dict(json.loads((Path(snapshot) / "config.json").read_text(encoding="utf-8")))
+        root = Path(snapshot)
+        raw = json.loads((root / "config.json").read_text(encoding="utf-8"))
+        if not isinstance(raw.get("quantization_config"), Mapping):
+            quant_path = root / "quantization_config.json"
+            if quant_path.is_file():
+                quant_raw = json.loads(quant_path.read_text(encoding="utf-8"))
+                if isinstance(quant_raw, Mapping):
+                    raw = dict(raw)
+                    raw["quantization_config"] = {
+                        k: v for k, v in quant_raw.items() if k != "tensor_storage"
+                    }
+        return cls.from_dict(raw)
 
     @classmethod
     def from_dict(cls, config: Mapping) -> ModelConfig:
@@ -101,6 +115,14 @@ class ModelConfig:
             if type(bits) is not int or bits != 4:
                 raise ValueError(f"Muse-Glimmer fractional_q4 requires bits=4, got {bits!r}")
             return cls(text=c, quantization=dict(quant_cfg), weights_format="int4")
+
+        if is_exl3_quantization(quant_cfg):
+            assert isinstance(quant_cfg, Mapping)
+            codebook = quant_cfg.get("codebook")
+            if codebook is not None and str(codebook).strip().lower() not in _SUPPORTED_EXL3_CODEBOOKS:
+                raise ValueError(f"unsupported Muse-Glimmer EXL3 codebook {codebook!r}")
+            compact_quant = {k: v for k, v in quant_cfg.items() if k != "tensor_storage"}
+            return cls(text=c, quantization=compact_quant, weights_format="exl3")
 
         quant = quantized_layers(dict(config))
         expected = {PREFIX + ".embed_tokens": "W4A16_NVFP4", "lm_head": "W4A16_NVFP4"}

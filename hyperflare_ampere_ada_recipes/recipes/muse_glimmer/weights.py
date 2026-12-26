@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Safetensors loading and Humming weight preparation for Muse Glimmer 1.5 30B."""
+"""Safetensors loading and Humming / EXL3 weight preparation for Muse Glimmer 1.5 30B."""
 
 from __future__ import annotations
 
@@ -13,14 +13,22 @@ import torch
 
 from ignition.preparation.persistent import allocated_tensor_bytes, persistent_copy, persistent_empty
 from ignition.preparation.rebuild_manifest import weight_container
+from ignition.preparation.storage_views import MappedHostAllocation
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
+from hyperflare_ampere_ada_recipes.components.exl3 import (
+    EXL3LinearWeight,
+    PreparedExl3Linear,
+    exl3_bits_from_trellis,
+)
 from hyperflare_ampere_ada_recipes.components.linear import (
     HummingLinearWeight,
     PreparedHummingLinear,
     prepare_linear,
 )
 from .config import ModelConfig, PREFIX
+
+LinearWeightSpec = PreparedHummingLinear | HummingLinearWeight | PreparedExl3Linear | EXL3LinearWeight
 
 _FP4_E2M1_TABLE = (
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
@@ -189,14 +197,14 @@ def make_nvfp4_humming_weight(
 )
 @dataclass(frozen=True)
 class LayerWeights:
-    qkv: PreparedHummingLinear | HummingLinearWeight | tuple[PreparedHummingLinear | HummingLinearWeight, ...]
-    output: PreparedHummingLinear | HummingLinearWeight
+    qkv: LinearWeightSpec | tuple[LinearWeightSpec, ...]
+    output: LinearWeightSpec
     input_norm: torch.Tensor
     post_attention_norm: torch.Tensor
     pre_feedforward_norm: torch.Tensor
     post_feedforward_norm: torch.Tensor
-    mlp_gate_up: PreparedHummingLinear | HummingLinearWeight | tuple[PreparedHummingLinear | HummingLinearWeight, ...]
-    mlp_down: PreparedHummingLinear | HummingLinearWeight
+    mlp_gate_up: LinearWeightSpec | tuple[LinearWeightSpec, ...]
+    mlp_down: LinearWeightSpec
 
 
 class _CheckpointReader:
@@ -225,6 +233,9 @@ class _CheckpointReader:
     def __exit__(self, *args) -> None:
         self._handles.clear()
 
+    def has(self, name: str) -> bool:
+        return name in self.manifest.tensors
+
     def get(self, name: str) -> torch.Tensor:
         if name not in self.manifest.tensors:
             raise ValueError(f"missing checkpoint tensor {name!r}")
@@ -239,18 +250,57 @@ def _load_bf16_persistent(reader: _CheckpointReader, name: str, device: torch.de
     return out
 
 
-def _load_embedding(config: ModelConfig, device: torch.device, dequant_chunk) -> torch.Tensor:
-    vocab, hidden = config.vocabulary, config.hidden
+def _allocate_embedding_storage(
+    vocab: int,
+    hidden: int,
+    device: torch.device,
+    *,
+    host_embed: bool = False,
+    core_storage=None,
+) -> tuple[torch.Tensor, torch.Tensor, object | None, int]:
+    """Allocate persistent VRAM or mapped-host storage for the BF16 token embedding table."""
+    if host_embed and device.type == "cuda":
+        if core_storage is not None and hasattr(core_storage, "host_allocate"):
+            region = core_storage.host_allocate("embed_tokens", (vocab, hidden), torch.bfloat16)
+            return region.host_view, region.device_view, None, int(region.extent)
+        alloc = MappedHostAllocation((vocab, hidden), torch.bfloat16, device, write_combined=False)
+        return alloc.host_view, alloc.device_view, alloc, int(alloc.nbytes)
     out = persistent_empty((vocab, hidden), dtype=torch.bfloat16, device=device)
+    return out, out, None, 0
+
+
+def _load_embedding(
+    config: ModelConfig,
+    device: torch.device,
+    dequant_chunk,
+    *,
+    host_embed: bool = False,
+    core_storage=None,
+) -> tuple[torch.Tensor, object | None, int]:
+    vocab, hidden = config.vocabulary, config.hidden
+    write_view, device_view, host_owner, mapped_host_bytes = _allocate_embedding_storage(
+        vocab,
+        hidden,
+        device,
+        host_embed=host_embed,
+        core_storage=core_storage,
+    )
     chunk_rows = 4096
     for start in range(0, vocab, chunk_rows):
         end = min(vocab, start + chunk_rows)
-        out[start:end].copy_(dequant_chunk(start, end))
-    record_numeric_tensor(out)
-    return out
+        write_view[start:end].copy_(dequant_chunk(start, end))
+    record_numeric_tensor(device_view)
+    return device_view, host_owner, mapped_host_bytes
 
 
-def _load_int4_embedding(reader: _CheckpointReader, config: ModelConfig, device: torch.device) -> torch.Tensor:
+def _load_int4_embedding(
+    reader: _CheckpointReader,
+    config: ModelConfig,
+    device: torch.device,
+    *,
+    host_embed: bool = False,
+    core_storage=None,
+) -> tuple[torch.Tensor, object | None, int]:
     prefix = PREFIX + ".embed_tokens"
     packed = reader.get(f"{prefix}.weight_packed")
     scale = reader.get(f"{prefix}.weight_scale")
@@ -263,10 +313,19 @@ def _load_int4_embedding(reader: _CheckpointReader, config: ModelConfig, device:
             scale[start:end].to(device),
             offset[start:end].to(device),
         ),
+        host_embed=host_embed,
+        core_storage=core_storage,
     )
 
 
-def _load_nvfp4_embedding(reader: _CheckpointReader, config: ModelConfig, device: torch.device) -> torch.Tensor:
+def _load_nvfp4_embedding(
+    reader: _CheckpointReader,
+    config: ModelConfig,
+    device: torch.device,
+    *,
+    host_embed: bool = False,
+    core_storage=None,
+) -> tuple[torch.Tensor, object | None, int]:
     prefix = PREFIX + ".embed_tokens"
     weight = reader.get(f"{prefix}.weight")
     scale = reader.get(f"{prefix}.weight_scale")
@@ -279,6 +338,30 @@ def _load_nvfp4_embedding(reader: _CheckpointReader, config: ModelConfig, device
             scale[start:end].to(device),
             scale2,
         ),
+        host_embed=host_embed,
+        core_storage=core_storage,
+    )
+
+
+def _load_bf16_embedding(
+    reader: _CheckpointReader,
+    config: ModelConfig,
+    device: torch.device,
+    *,
+    host_embed: bool = False,
+    core_storage=None,
+) -> tuple[torch.Tensor, object | None, int]:
+    prefix = PREFIX + ".embed_tokens"
+    weight = reader.get(f"{prefix}.weight")
+    expected_shape = (config.vocabulary, config.hidden)
+    if tuple(weight.shape) != expected_shape:
+        raise ValueError(f"{prefix}.weight expected shape {expected_shape}, got {tuple(weight.shape)}")
+    return _load_embedding(
+        config,
+        device,
+        lambda start, end: weight[start:end].to(dtype=torch.bfloat16),
+        host_embed=host_embed,
+        core_storage=core_storage,
     )
 
 
@@ -346,6 +429,45 @@ def _load_nvfp4_linear(
     return _maybe_prepare_linear(raw, device=device, locks=locks)
 
 
+def _load_exl3_linear(
+    reader: _CheckpointReader,
+    prefix: str,
+    *,
+    shape_n: int,
+    shape_k: int,
+    device: torch.device,
+    default_codebook: str | None = None,
+) -> PreparedExl3Linear | EXL3LinearWeight:
+    trellis = reader.get(f"{prefix}.trellis")
+    suh = reader.get(f"{prefix}.suh")
+    svh = reader.get(f"{prefix}.svh")
+    has_mul1 = reader.has(f"{prefix}.mul1")
+    has_mcg = reader.has(f"{prefix}.mcg")
+    if not has_mul1 and not has_mcg and default_codebook is not None:
+        codebook = str(default_codebook).strip().lower()
+        has_mul1 = codebook == "mul1"
+        has_mcg = codebook == "mcg"
+    bias = reader.get(f"{prefix}.bias") if reader.has(f"{prefix}.bias") else None
+    bits = exl3_bits_from_trellis(trellis.shape)
+    padded_n = int(svh.shape[0])
+    raw = EXL3LinearWeight(
+        shape_n=shape_n,
+        shape_k=shape_k,
+        trellis=trellis,
+        suh=suh,
+        svh=svh,
+        bits=bits,
+        mul1=has_mul1,
+        mcg=has_mcg,
+        bias=bias,
+        torch_dtype=torch.bfloat16,
+        padded_out_features=padded_n,
+    )
+    if device.type != "cuda":
+        return raw
+    return PreparedExl3Linear(raw, device=device, persist=True, warmup_tokens=0)
+
+
 @dataclass(frozen=True)
 class ModelWeights:
     """Loaded Muse Glimmer 1.5 30B language-model weights for SM80/SM86/SM89."""
@@ -353,9 +475,11 @@ class ModelWeights:
     config: ModelConfig
     embedding: torch.Tensor
     norm: torch.Tensor
-    head: PreparedHummingLinear | HummingLinearWeight
+    head: LinearWeightSpec
     layers: tuple[LayerWeights, ...]
     allocated_bytes: int
+    mapped_host_bytes: int = 0
+    host_resources: tuple[object, ...] = ()
 
     @classmethod
     def load(
@@ -366,14 +490,18 @@ class ModelWeights:
         locks: torch.Tensor | None = None,
         progress=None,
         core_storage=None,
+        host_embed: bool = False,
     ) -> ModelWeights:
-        del progress, core_storage
+        del progress
         dev = torch.device(device)
         config = ModelConfig.load(manifest.metadata_path)
         before = allocated_tensor_bytes(dev) if dev.type == "cuda" else 0
+        host_resources: list[object] = []
         with _CheckpointReader(manifest) as reader:
             if config.weights_format == "int4":
-                embedding = _load_int4_embedding(reader, config, dev)
+                embedding, host_owner, mapped_host_bytes = _load_int4_embedding(
+                    reader, config, dev, host_embed=host_embed, core_storage=core_storage
+                )
                 head = _load_int4_linear(
                     reader,
                     ("lm_head",),
@@ -382,8 +510,23 @@ class ModelWeights:
                     device=dev,
                     locks=locks,
                 )
+            elif config.weights_format == "exl3":
+                exl3_codebook = config.quantization.get("codebook")
+                embedding, host_owner, mapped_host_bytes = _load_bf16_embedding(
+                    reader, config, dev, host_embed=host_embed, core_storage=core_storage
+                )
+                head = _load_exl3_linear(
+                    reader,
+                    "lm_head",
+                    shape_n=config.vocabulary,
+                    shape_k=config.hidden,
+                    device=dev,
+                    default_codebook=exl3_codebook,
+                )
             else:
-                embedding = _load_nvfp4_embedding(reader, config, dev)
+                embedding, host_owner, mapped_host_bytes = _load_nvfp4_embedding(
+                    reader, config, dev, host_embed=host_embed, core_storage=core_storage
+                )
                 head = _load_nvfp4_linear(
                     reader,
                     "lm_head",
@@ -392,6 +535,8 @@ class ModelWeights:
                     device=dev,
                     locks=locks,
                 )
+            if host_owner is not None:
+                host_resources.append(host_owner)
             norm = _load_bf16_persistent(reader, PREFIX + ".norm.weight", dev)
             layers = []
             for index in range(config.layers):
@@ -435,6 +580,53 @@ class ModelWeights:
                         expected_ns=(config.hidden,),
                         device=dev,
                         locks=locks,
+                    )
+                elif config.weights_format == "exl3":
+                    exl3_codebook = config.quantization.get("codebook")
+                    qkv = tuple(
+                        _load_exl3_linear(
+                            reader,
+                            f"{base}.self_attn.{name}_proj",
+                            shape_n=dim,
+                            shape_k=config.hidden,
+                            device=dev,
+                            default_codebook=exl3_codebook,
+                        )
+                        for name, dim in (("q", q_dim), ("k", kv_dim), ("v", kv_dim), ("gate", q_dim))
+                    )
+                    output = _load_exl3_linear(
+                        reader,
+                        f"{base}.self_attn.o_proj",
+                        shape_n=config.hidden,
+                        shape_k=q_dim,
+                        device=dev,
+                        default_codebook=exl3_codebook,
+                    )
+                    mlp_gate_up = (
+                        _load_exl3_linear(
+                            reader,
+                            f"{base}.mlp.gate_proj",
+                            shape_n=config.intermediate,
+                            shape_k=config.hidden,
+                            device=dev,
+                            default_codebook=exl3_codebook,
+                        ),
+                        _load_exl3_linear(
+                            reader,
+                            f"{base}.mlp.up_proj",
+                            shape_n=config.intermediate,
+                            shape_k=config.hidden,
+                            device=dev,
+                            default_codebook=exl3_codebook,
+                        ),
+                    )
+                    mlp_down = _load_exl3_linear(
+                        reader,
+                        f"{base}.mlp.down_proj",
+                        shape_n=config.hidden,
+                        shape_k=config.intermediate,
+                        device=dev,
+                        default_codebook=exl3_codebook,
                     )
                 else:
                     qkv = tuple(
@@ -491,4 +683,6 @@ class ModelWeights:
             head=head,
             layers=tuple(layers),
             allocated_bytes=after - before,
+            mapped_host_bytes=mapped_host_bytes,
+            host_resources=tuple(host_resources),
         )

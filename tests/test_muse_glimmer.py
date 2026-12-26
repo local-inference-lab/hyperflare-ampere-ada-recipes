@@ -293,14 +293,20 @@ def test_planning_fit_and_kv_dtype_guards_across_sm80_sm86_sm89(monkeypatch, tmp
     assert int4_sm80.fits
     assert int4_sm80.headroom_bytes == planning.HEADROOM_BYTES
 
-    # FP8 KV must fail closed with UsageError on Ampere SM80/SM86 and non-SM8x GPUs.
+    # FP8 KV is unlocked on Ampere SM80/SM86 and Ada SM89 (FlashInfer FA2 FP8 KV dequant).
     fp8_params = replace(
         ampere_recipe.parameters,
         kv_cache_dtype=replace(ampere_recipe.parameters.kv_cache_dtype, dtype="fp8"),
     )
+    for gpus, bf16_baseline in ((sm86, int4_sm86), (sm80, int4_sm80)):
+        fp8_ampere = planning.fit(ampere_recipe, int4_ckpt, gpus, parameters=fp8_params)
+        assert fp8_ampere.fits
+        assert fp8_ampere.tokens > bf16_baseline.tokens
+
+    # Non-SM8x GPUs must still fail closed with UsageError for --kv-cache-dtype fp8.
     sm75 = (_gpu(0, capability=(7, 5), total_gib=16, free_gib=15.5),)
     sm120 = (_gpu(0, capability=(12, 0), total_gib=96, free_gib=95.5),)
-    for gpus in (sm86, sm80, sm75, sm120):
+    for gpus in (sm75, sm120):
         ctx = ParameterContext(
             recipe=ampere_recipe,
             checkpoint=int4_ckpt,
@@ -309,10 +315,10 @@ def test_planning_fit_and_kv_dtype_guards_across_sm80_sm86_sm89(monkeypatch, tmp
             world_size=1,
             gpus=gpus,
         )
-        with pytest.raises(UsageError, match="requires Ada SM89") as exc_root:
+        with pytest.raises(UsageError, match="SM80, SM86, or SM89") as exc_root:
             fp8_params.validate(ctx)
         assert type(exc_root.value) is UsageError
-        with pytest.raises(UsageError, match="requires Ada SM89") as exc_kv:
+        with pytest.raises(UsageError, match="SM80, SM86, or SM89") as exc_kv:
             fp8_params.kv_cache_dtype.validate(ctx)
         assert type(exc_kv.value) is UsageError
 
