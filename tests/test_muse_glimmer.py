@@ -117,7 +117,7 @@ expected_root = Path({str(worktree_root)!r}).resolve()
 assert Path(recipes.__file__).resolve().is_relative_to(expected_root), (
     f'imported recipes from {{recipes.__file__}}, expected under {{expected_root}}'
 )
-assert recipes.aliases() == ('muse-glimmer-1.5-30b-int4', 'muse-glimmer-1.5-30b-nvfp4')
+assert {{'muse-glimmer-1.5-30b-int4', 'muse-glimmer-1.5-30b-nvfp4'}} <= set(recipes.aliases())
 with contextlib.redirect_stdout(io.StringIO()):
     for alias in ('muse-glimmer-1.5-30b-int4', 'muse-glimmer-1.5-30b-nvfp4'):
         try:
@@ -146,8 +146,13 @@ assert not (blocked & set(sys.modules)), f'unexpected imports: {{blocked & set(s
 
 def test_package_has_zero_blackwell_or_b12x_imports():
     pkg_root = Path(__file__).resolve().parents[1] / "hyperflare_ampere_ada_recipes"
-    forbidden = ("hyperflare_recipes", "b12x")
+    muse_glimmer_root = pkg_root / "recipes" / "muse_glimmer"
     for path in sorted(pkg_root.rglob("*.py")):
+        forbidden = (
+            ("hyperflare_recipes", "b12x")
+            if path.is_relative_to(muse_glimmer_root)
+            else ("hyperflare_recipes",)
+        )
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -539,11 +544,11 @@ def test_prepared_batch_prefill_1d_positions_and_batch_inputs_schema():
     )
 
     assert "prefill_positions" not in BatchInputs.__dataclass_fields__
-    assert "draft_page_tables" not in BatchInputs.__dataclass_fields__
 
     pool = _make_small_paged_storage(slots=6, pages=8)
     requests = DeviceRequestState.allocate("cpu", vocab_size=1000, capacity=2)
     inputs = BatchInputs.allocate(tokens=8, blocks=4, device="cpu", capacity=2)
+    assert inputs.draft_page_tables is None
     assert "prefill_positions" not in inputs.buffers()
     assert "draft_page_tables" not in inputs.buffers()
 

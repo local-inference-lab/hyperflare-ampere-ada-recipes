@@ -24,14 +24,24 @@ on `ignition` from `NVIDIA/hyperflare-inference`.
   Ada Generation, L40S, L40, L4).
 
 Unlike Blackwell (`SM103`/`SM120`/`SM121`), Ampere and Ada do not support
-Blackwell block-scaled FP4/MXFP8 (`tcgen05` / `b12x`) kernels. Recipes in this
-repository target SM80/SM86/SM89 directly with FlashInfer FA2 attention and
-sampling, Humming (`humming-kernels` JIT-compiled dense and MoE quantized GEMMs
-for W4A16/W8A16/W8A8/W4A8/FP8/MXFP/NVFP4), Triton, cuBLAS/cuBLASLt
-(BF16/FP16/INT8 on SM80/SM86; plus native FP8 E4M3/E5M2 on SM89), CUTLASS/CuTe
-DSL, and custom CUDA C++ extensions in `csrc/`. Exported cores conform to the
-Helios `ModelContract` and are served by the native `flare` binary with zero
-Python at runtime.
+Blackwell-only `tcgen05` block-scaled FP4/MXFP8 kernels. Recipes in this
+repository target SM80/SM86/SM89 directly with SM80/SM86/SM89-compatible
+`b12x` kernels (EXL3 trellis GEMM, embeddings, and paged state ops), FlashInfer
+FA2 attention and sampling, Humming (`humming-kernels` JIT-compiled dense and MoE
+quantized GEMMs for W4A16/W8A16/W8A8/W4A8/FP8/MXFP/NVFP4), Triton,
+cuBLAS/cuBLASLt (BF16/FP16/INT8 on SM80/SM86; plus native FP8 E4M3/E5M2 on
+SM89), CUTLASS/CuTe DSL, and custom CUDA C++ extensions in `csrc/`. Exported
+cores conform to the Helios `ModelContract` and are served by the native `flare`
+binary with zero Python at runtime.
+
+## Registered recipes
+
+| Recipe | Checkpoint alias | Architecture & format | Status |
+|---|---|---|---|
+| `muse_glimmer` | `muse-glimmer-1.5-30b-int4` | TP=1 Muse-Glimmer-1.5-30B QAD INT4 (`fractional_q4`, hybrid SWA-2048 + Global NoPE FlashInfer FA2, language-model only) | Qualified on SM86 (RTX 3090 24 GiB: `ignition-ampere-ada export` + `flare run`); SM80 and SM89 qualification pending |
+| `muse_glimmer` | `muse-glimmer-1.5-30b-nvfp4` | TP=1 Muse-Glimmer-1.5-30B QAD NVFP4 (ModelOpt NVFP4, hybrid SWA-2048 + Global NoPE FlashInfer FA2, language-model only) | Implemented for SM80/SM86/SM89; live export and `flare run` qualification pending |
+| `mistral5` | `nemochonk-nano-95b-exl3` | TP=1 NemoChonk-Nano-95B EXL3 MUL1 1.66bpw QAD (mixed-rate MCKP routed experts, pinned host-mapped BF16 embeddings on GPUs with `<= 36 GiB` VRAM, optional 1-layer MTP-3 drafter, language-model only) | Qualified on SM86 (RTX 3090 24 GiB `ga102-tp1`: `ignition-ampere-ada export` + `flare run`); SM80 and SM89 qualification pending |
+| `mistral5` | `nemochonk-nano-95b-exl3-1.78bpw` | TP=1 NemoChonk-Nano-95B EXL3 MUL1 1.78bpw QAD (uniform routed experts, 4-bit EXL3 GPU embeddings, optional 1-layer MTP-3 drafter, language-model only) | Implemented for SM80/SM86/SM89; live export and `flare run` qualification pending |
 
 ## Repository layout
 

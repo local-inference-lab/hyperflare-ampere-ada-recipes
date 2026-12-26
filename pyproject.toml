@@ -44,7 +44,7 @@ flashinfer-python = { git = "https://github.com/local-inference-lab/flashinfer.g
 include = ["hyperflare_ampere_ada_recipes*"]
 
 [tool.setuptools.package-data]
-hyperflare_ampere_ada_recipes = ["recipes/*/assets/*.json"]
+hyperflare_ampere_ada_recipes = ["recipes/*/assets/*.jinja", "recipes/*/assets/*.json"]
 
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"

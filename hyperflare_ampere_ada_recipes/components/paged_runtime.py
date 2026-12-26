@@ -5,7 +5,9 @@
 
 Provides CUDA-graph-safe runtime orchestration built directly on
 ``ignition.components`` for capturing prefill, decode, resume, init, restore,
-and snapshot graphs on Ampere (SM80/SM86) and Ada (SM89) GPUs.
+and snapshot graphs on Ampere (SM80/SM86) and Ada (SM89) GPUs. Supports both
+plain paged caches and speculative cores that maintain a one-page-shifted
+trailing draft page table.
 """
 
 from __future__ import annotations
@@ -172,7 +174,12 @@ class PagedStateStorage(StateStorage):
 
 @dataclass(frozen=True)
 class BatchInputs:
-    """Host-uploaded Helios 1D text execution inputs bound into captured graphs."""
+    """Host-uploaded Helios 1D text execution inputs bound into captured graphs.
+
+    Speculative recipes may also bind ``draft_page_tables`` with shape
+    ``[capacity, draft_blocks]``; plain recipes leave ``draft_page_tables`` as
+    ``None`` and omit it from ``buffers()``.
+    """
 
     row_slot_ids: torch.Tensor
     row_generations: torch.Tensor
@@ -182,6 +189,7 @@ class BatchInputs:
     sample_enabled: torch.Tensor
     query_lengths: torch.Tensor
     token_ids: torch.Tensor
+    draft_page_tables: torch.Tensor | None = None
 
     @classmethod
     def allocate(
@@ -191,11 +199,15 @@ class BatchInputs:
         device: torch.device | str,
         *,
         capacity: int,
+        draft_blocks: int | None = None,
     ) -> BatchInputs:
         def zeros(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
             tensor = persistent_empty(shape, dtype=dtype, device=device)
             tensor.zero_()
             return tensor
+
+        if draft_blocks is not None and (type(draft_blocks) is not int or draft_blocks <= 0):
+            raise ValueError("draft_blocks must be a positive integer or None")
 
         return cls(
             row_slot_ids=zeros((capacity,), torch.int32).fill_(-1),
@@ -206,10 +218,19 @@ class BatchInputs:
             sample_enabled=zeros((capacity,), torch.int32),
             query_lengths=zeros((capacity,), torch.int32),
             token_ids=zeros((tokens,), torch.int64),
+            draft_page_tables=(
+                None
+                if draft_blocks is None
+                else zeros((capacity, draft_blocks), torch.int32).fill_(-1)
+            ),
         )
 
     def buffers(self) -> dict[str, torch.Tensor]:
-        return {name: getattr(self, name) for name in self.__dataclass_fields__}
+        return {
+            name: value
+            for name in self.__dataclass_fields__
+            if (value := getattr(self, name)) is not None
+        }
 
 
 @dataclass(frozen=True)
@@ -614,7 +635,7 @@ def _write_maintenance_completions(
 ) -> None:
     """Write Helios completion records for init, restore, and snapshot transitions.
 
-    Matches the exact int64 field layout produced by ``ignition.components.sampling._write_completion``
+    Matches the int64 field layout produced by ``ignition.components.sampling._write_completion``
     when no token is emitted (``token = -1``, ``emitted_count = 0``).
     """
     device = records.device
@@ -666,7 +687,14 @@ def _write_maintenance_completions(
 
 
 class PreparedMaintenance:
-    """Single-GPU init, restore, and snapshot state-transfer graph."""
+    """Single-GPU init, restore, and snapshot state-transfer graph.
+
+    When ``draft_page_tables`` is provided, transfers include the pool's
+    trailing draft pages (via ``trailing_pages`` or ``pool.draft_pages()``).
+    When ``draft_page_tables`` is ``None``, regions whose names start with
+    ``"mtp."`` are excluded from row copies so plain maintenance graphs leave
+    uninitialized draft regions untouched.
+    """
 
     def __init__(
         self,
@@ -682,6 +710,9 @@ class PreparedMaintenance:
         capacity: int,
         page_tokens: int,
         admission_buffers: AdmissionBuffers | None = None,
+        draft_page_tables: torch.Tensor | None = None,
+        trailing_pages: Iterable[tuple[str, torch.Tensor]] | None = None,
+        excluded_regions: Iterable[str] | None = None,
     ) -> None:
         if mode not in ("init", "restore", "snapshot"):
             raise ValueError(f"PreparedMaintenance requires init, restore, or snapshot, got {mode!r}")
@@ -697,6 +728,7 @@ class PreparedMaintenance:
         self.sequence = sequence
         self.capacity = capacity
         self.snapshot = mode == "snapshot"
+        self.draft_page_tables = draft_page_tables
 
         if self.snapshot:
             self.slots = inputs.row_slot_ids
@@ -720,14 +752,40 @@ class PreparedMaintenance:
             self.admission.prepare()
             self.admission.functional()
 
+        target_pages = (
+            tuple(pool.target_partial_pages())
+            if hasattr(pool, "target_partial_pages")
+            else tuple(pool.partial_pages())
+        )
+        if trailing_pages is not None:
+            resolved_trailing_pages = tuple(trailing_pages)
+        elif draft_page_tables is not None and hasattr(pool, "draft_pages"):
+            resolved_trailing_pages = tuple(pool.draft_pages())
+        else:
+            resolved_trailing_pages = ()
+
+        if excluded_regions is not None:
+            resolved_excluded = tuple(excluded_regions)
+        elif draft_page_tables is None:
+            resolved_excluded = tuple(
+                region.name
+                for region in pool.layout.regions
+                if region.name.startswith("mtp.")
+            )
+        else:
+            resolved_excluded = ()
+
         self.transfer = PreparedStateTransfer(
             pool,
             commands,
             inputs.page_tables,
-            pages=tuple(pool.partial_pages()),
+            pages=target_pages,
             page_tokens=page_tokens,
             state_rows=inputs.request_state_rows,
             requests=requests,
+            trailing_pages=resolved_trailing_pages,
+            trailing_tables=draft_page_tables,
+            excluded_regions=resolved_excluded,
         )
         self.transfer.prepare()
         self.history = PreparedRequestHistory(
