@@ -11,6 +11,10 @@ import torch
 
 from ignition.preparation.persistent import persistent_copy
 
+from hyperflare_ampere_ada_recipes.components.dflash2_kernels import (
+    triton_commit_swa_verify,
+    triton_stage_windows_fp8,
+)
 from hyperflare_ampere_ada_recipes.components.exl3 import (
     EXL3TrellisWeight,
     PairedTrellisProjection,
@@ -42,6 +46,8 @@ class StepAttentionContext:
     swa_slots: torch.Tensor | None
     swa_pages: torch.Tensor | None
     swa_lengths: torch.Tensor
+    token_req_ids: torch.Tensor | None = None
+    token_offsets: torch.Tensor | None = None
 
 
 def resolve_linear(
@@ -90,6 +96,7 @@ class AttentionScratch:
         device: torch.device | str,
         *,
         requests: int = 1,
+        max_row_tokens: int = 0,
         kv_dtype: torch.dtype | str = torch.bfloat16,
         buffers=None,
         fused: bool = True,
@@ -124,7 +131,7 @@ class AttentionScratch:
             window = max(a.window for a in geometries)
             pages = max(
                 (tokens + max(window, 0) + PAGE_TOKENS - 1) // PAGE_TOKENS,
-                requests * ((max(window, 0) + PAGE_TOKENS - 1) // PAGE_TOKENS),
+                requests * ((max(window, 0) + max(max_row_tokens, 0) + PAGE_TOKENS - 1) // PAGE_TOKENS),
             )
             window_key = zeros(pages, PAGE_TOKENS, geometry.kv_heads, geometry.key_dim, dtype=resolved_kv)
             window_value = zeros(pages, PAGE_TOKENS, geometry.kv_heads, geometry.value_dim, dtype=resolved_kv)
@@ -174,11 +181,12 @@ class PreparedAttention(torch.nn.Module):
         mode: str,
         locks: torch.Tensor | None = None,
         attention: FlashInferFA2PagedAttention | None = None,
+        verify_kv_record: tuple[torch.Tensor, torch.Tensor] | None = None,
         session=None,
         name_prefix: str = "",
     ) -> None:
         super().__init__()
-        if mode not in ("prefill", "decode"):
+        if mode not in ("prefill", "decode", "verify"):
             raise ValueError(f"unsupported Muse-Glimmer attention mode: {mode!r}")
         self.layer = layer
         self.mode = mode
@@ -293,21 +301,39 @@ class PreparedAttention(torch.nn.Module):
         self.key_cache = pool.cache(layer, "key")
         self.value_cache = pool.cache(layer, "value")
         self.staged_pages = None
+        self.verify_pages_per_row = 0
+        self._verify_k_rec: torch.Tensor | None = None
+        self._verify_v_rec: torch.Tensor | None = None
         self.window_row_stride = 0
         self.window_columns = None
         window_left = -1
 
         if geometry.window > 0:
             window_left = geometry.window - 1
-            if mode == "prefill":
+            if mode in ("prefill", "verify"):
                 if scratch.window_key is None or scratch.window_value is None:
-                    raise ValueError("prefill sliding-window attention requires allocated window scratch")
+                    raise ValueError(f"{mode} sliding-window attention requires allocated window scratch")
                 k_sample, v_sample = scratch.window_key, scratch.window_value
                 rows = int(metadata.lengths.numel())
+                max_pages = int(k_sample.shape[0]) // rows
+                self.verify_pages_per_row = max_pages
                 self.staged_pages = persistent_copy(
-                    torch.arange(k_sample.shape[0], dtype=torch.int32, device=device).view(rows, -1)
+                    torch.arange(rows * max_pages, dtype=torch.int32, device=device).view(rows, max_pages)
                 )
-                max_pages = int(self.staged_pages.shape[1])
+                if mode == "verify":
+                    if verify_kv_record is not None:
+                        self._verify_k_rec, self._verify_v_rec = verify_kv_record
+                    else:
+                        self._verify_k_rec = torch.zeros(
+                            (warmup_tokens, geometry.kv_heads, geometry.key_dim),
+                            dtype=torch.bfloat16,
+                            device=device,
+                        )
+                        self._verify_v_rec = torch.zeros(
+                            (warmup_tokens, geometry.kv_heads, geometry.value_dim),
+                            dtype=torch.bfloat16,
+                            device=device,
+                        )
             else:
                 k_sample = pool.window_pages(layer, "key")
                 v_sample = pool.window_pages(layer, "value")
@@ -479,8 +505,34 @@ class PreparedAttention(torch.nn.Module):
                 k_out=k_out,
             )
             v_view = v_in.reshape(tokens, a.kv_heads, a.value_dim).contiguous()
-            stage_windows(self.key_cache, k_out, self.scratch.window_key, m)
-            stage_windows(self.value_cache, v_view, self.scratch.window_value, m)
+            if self.mode == "verify":
+                assert (
+                    self._verify_k_rec is not None
+                    and self._verify_v_rec is not None
+                    and step_ctx is not None
+                    and step_ctx.token_req_ids is not None
+                    and step_ctx.token_offsets is not None
+                )
+                self._verify_k_rec[:tokens].copy_(k_out)
+                self._verify_v_rec[:tokens].copy_(v_view)
+                triton_stage_windows_fp8(
+                    self.key_cache,
+                    self.value_cache,
+                    k_out,
+                    v_view,
+                    m.state_rows,
+                    m.starts,
+                    step_ctx.token_req_ids,
+                    step_ctx.token_offsets,
+                    self.scratch.window_key,
+                    self.scratch.window_value,
+                    ring_size=a.window,
+                    page_size=PAGE_TOKENS,
+                    pages_per_row=self.verify_pages_per_row,
+                )
+            else:
+                stage_windows(self.key_cache, k_out, self.scratch.window_key, m)
+                stage_windows(self.value_cache, v_view, self.scratch.window_value, m)
             pages = self.staged_pages
             lengths = (
                 step_ctx.swa_lengths
@@ -505,3 +557,30 @@ class PreparedAttention(torch.nn.Module):
         gated = fused_sigmoid_gate(attended, gate, self.scratch.gated[:tokens])
         out = self.o_proj(gated, output=self.scratch.output[:tokens])
         return out.view_as(hidden_states), None
+
+    def commit_verify(
+        self,
+        *,
+        state_rows: torch.Tensor,
+        base_positions: torch.Tensor,
+        accepted_counts: torch.Tensor,
+        token_req_ids: torch.Tensor,
+        token_offsets: torch.Tensor,
+    ) -> None:
+        """Commit accepted verify SWA K/V tokens into this layer's circular ring."""
+        if self.geometry.window <= 0 or self.mode != "verify":
+            return
+        assert self._verify_k_rec is not None and self._verify_v_rec is not None
+        tokens = int(token_req_ids.shape[0])
+        triton_commit_swa_verify(
+            self._verify_k_rec[:tokens],
+            self._verify_v_rec[:tokens],
+            self.key_cache,
+            self.value_cache,
+            state_rows,
+            base_positions,
+            accepted_counts,
+            token_req_ids,
+            token_offsets,
+            ring_size=self.geometry.window,
+        )

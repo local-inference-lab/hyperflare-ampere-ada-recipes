@@ -21,6 +21,7 @@ from ignition.parameters import ParameterContext
 
 from hyperflare_ampere_ada_recipes import recipes as recipe_registry
 from hyperflare_ampere_ada_recipes.recipes.muse_glimmer.config import ModelConfig
+from hyperflare_ampere_ada_recipes.recipes.muse_glimmer.draft_config import DEFAULT_DRAFT_BYTES
 from hyperflare_ampere_ada_recipes.recipes.muse_glimmer.recipe import (
     RECIPE,
     _INT4_EMBEDDING_EXPANSION,
@@ -199,7 +200,8 @@ def test_pool_byte_accounting_matches_recipe_rank_costs():
 
     cfg = ModelConfig.from_dict(_sample_config(weights_format="int4"))
     assert page_bytes(cfg, kv_dtype="bf16") == RECIPE.ranks[1].page_bytes
-    assert continuation_layout(cfg, kv_dtype="bf16").row_bytes == RECIPE.ranks[1].state_row_bytes
+    assert continuation_layout(cfg, kv_dtype="bf16", dflash=True).row_bytes == RECIPE.ranks[1].state_row_bytes
+    assert continuation_layout(cfg, kv_dtype="bf16", dflash=False).row_bytes == RECIPE.plain_ranks[1].state_row_bytes
 
     ctx = ParameterContext(
         recipe=RECIPE,
@@ -211,7 +213,11 @@ def test_pool_byte_accounting_matches_recipe_rank_costs():
     )
     fp8_row_bytes, fp8_page_bytes = _glimmer_fp8_rank_costs(RECIPE.ranks[1], ctx)
     assert page_bytes(cfg, kv_dtype="fp8") == fp8_page_bytes
-    assert continuation_layout(cfg, kv_dtype="fp8").row_bytes == fp8_row_bytes
+    assert continuation_layout(cfg, kv_dtype="fp8", dflash=True).row_bytes == fp8_row_bytes
+
+    plain_fp8_row_bytes, plain_fp8_page_bytes = _glimmer_fp8_rank_costs(RECIPE.plain_ranks[1], ctx)
+    assert page_bytes(cfg, kv_dtype="fp8") == plain_fp8_page_bytes
+    assert continuation_layout(cfg, kv_dtype="fp8", dflash=False).row_bytes == plain_fp8_row_bytes
 
 
 def test_fractional_q4_and_nvfp4_weight_dequant_and_humming_conversion_parity():
@@ -357,7 +363,8 @@ def test_planning_fit_and_kv_dtype_guards_across_sm80_sm86_sm89(monkeypatch, tmp
         (d / "config.json").write_text(json.dumps(_sample_config(weights_format=fmt)), encoding="utf-8")
         replaced = inspect_replacement(d, RECIPE.checkpoints[0])
         assert replaced is not None
-        assert replaced.device_bytes == exp_dev
+        assert replaced.draft_bytes == DEFAULT_DRAFT_BYTES
+        assert replaced.device_bytes == exp_dev + DEFAULT_DRAFT_BYTES
         assert replaced.expansion_bytes == exp_exp
 
     minimal = tmp_path / "minimal"

@@ -119,8 +119,9 @@ def test_inspect_replacement_exl3_estimates_mapped_host_and_device_bytes(tmp_pat
     replaced = inspect_replacement(ckpt_dir, base)
     assert replaced is not None
     assert replaced.mapped_host_bytes == _EMBEDDING_BF16_BYTES
-    assert replaced.device_bytes > 0
-    assert replaced.stored_bytes == replaced.device_bytes + _EMBEDDING_BF16_BYTES
+    assert replaced.draft_bytes > 0
+    assert replaced.device_bytes > replaced.draft_bytes
+    assert replaced.stored_bytes == (replaced.device_bytes - replaced.draft_bytes) + _EMBEDDING_BF16_BYTES
     assert replaced.served_model_name == "Muse-Glimmer-Custom-EXL3"
 
 

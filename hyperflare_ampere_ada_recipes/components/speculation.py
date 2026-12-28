@@ -577,7 +577,7 @@ def _mask_invalid_scores(Scores, Valid, V: tl.constexpr, BLOCK: tl.constexpr):
     tl.store(Scores + pid0.to(tl.int64) * V + token, val, mask=inside)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["packed_rows"])
 def _requested_logit_row_gather(
     Logits,
     SampleIndices,
@@ -2186,6 +2186,15 @@ class PreparedSpeculativeStateCommit:
         if self.logprobs is not None:
             self.logprobs.prepare()
             if self._compact_logits:
+                if self.slots.is_cuda and self.requested is not None:
+                    # Eagerly compile and load _requested_logit_row_gather before CUDA graph capture.
+                    device = self.slots.device
+                    vocab = int(self.state.vocab_size)
+                    dtype = self.logprobs.logits.dtype if self.logprobs.logits is not None else torch.bfloat16
+                    dummy_logits = torch.zeros((1, vocab), dtype=dtype, device=device)
+                    dummy_idx = torch.zeros((self._batch * self._width,), dtype=torch.int64, device=device)
+                    self._gather_compact_logprobs(dummy_logits, self.slots, self.live, dummy_idx)
+                    torch.cuda.synchronize(device)
                 self.logprobs.release_logits()
 
     _output_names = (

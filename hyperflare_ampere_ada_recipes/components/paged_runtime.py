@@ -258,12 +258,14 @@ class Metadata:
         device: torch.device | str,
         *,
         buffers=None,
+        samples: int | None = None,
     ) -> Metadata:
         def zeros(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
             if buffers is not None:
                 return buffers.zeros(shape, dtype)
             return torch.zeros(shape, dtype=dtype, device=device)
 
+        sample_count = rows if samples is None else int(samples)
         return cls(
             live_counts=zeros((1,), torch.int32),
             starts=zeros((rows,), torch.int32),
@@ -275,7 +277,7 @@ class Metadata:
             state_rows=zeros((rows,), torch.int64),
             page_table=zeros((rows, blocks), torch.int32),
             token_page_table=zeros((tokens, blocks), torch.int32),
-            sample_indices=zeros((rows,), torch.int64),
+            sample_indices=zeros((sample_count,), torch.int64),
         )
 
 

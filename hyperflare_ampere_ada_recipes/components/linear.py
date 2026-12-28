@@ -35,6 +35,7 @@ _FP8_HUMMING_DTYPE_STRS = frozenset({"float8e4m3", "float8e5m2"})
 _DEFAULT_LOCK_ELEMENTS = 131_072
 
 
+@weight_container(("weight", "bias"))
 @dataclass(frozen=True)
 class DenseLinearWeight:
     """Unquantized BF16/FP16 linear weight ``[out_features, in_features]`` with optional bias."""

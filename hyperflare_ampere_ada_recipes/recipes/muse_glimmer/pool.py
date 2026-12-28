@@ -45,10 +45,17 @@ def page_bytes(config, *, kv_dtype: torch.dtype | str = torch.bfloat16) -> int:
     return sum(shape[0] for _, shape in page_specs(config, kv_dtype=kv_dtype))
 
 
+_DFLASH_LAYERS = 5
+_DFLASH_WINDOW = 2048
+_DFLASH_KV_HEADS = 8
+_DFLASH_HEAD_DIM = 128
+
+
 def continuation_layout(
     config,
     *,
     kv_dtype: torch.dtype | str = torch.bfloat16,
+    dflash: bool = False,
 ) -> StateLayout:
     dtype = resolve_kv_dtype(kv_dtype)
     regions = []
@@ -57,6 +64,16 @@ def continuation_layout(
         if geometry.window > 0:
             for kind, dim in (("key", geometry.key_dim), ("value", geometry.value_dim)):
                 regions.append((f"layer{layer}.{kind}", (geometry.window, geometry.kv_heads, dim), dtype))
+    if dflash:
+        for dlayer in range(_DFLASH_LAYERS):
+            for kind in ("key", "value"):
+                regions.append(
+                    (
+                        f"draft{dlayer}.{kind}",
+                        (_DFLASH_WINDOW, _DFLASH_KV_HEADS, _DFLASH_HEAD_DIM),
+                        torch.float8_e4m3fn,
+                    )
+                )
     regions.extend((name, shape, torch.uint8) for name, shape in page_specs(config, kv_dtype=dtype))
     regions.extend(
         (
@@ -82,10 +99,15 @@ class ContinuationPool(PagedStateStorage):
 
     config: object
     kv_dtype_name: str = "bf16"
+    has_dflash: bool = False
 
     @property
     def kv_dtype(self) -> torch.dtype:
         return resolve_kv_dtype(self.kv_dtype_name)
+
+    @property
+    def draft_kv_dtype(self) -> torch.dtype:
+        return torch.float8_e4m3fn
 
     @property
     def page_tokens(self) -> int:
@@ -104,9 +126,10 @@ class ContinuationPool(PagedStateStorage):
         maximum_rows: int | None = None,
         backed_slots: int | None = None,
         kv_dtype: torch.dtype | str = torch.bfloat16,
+        dflash: bool = False,
     ) -> ContinuationPool:
         dtype = resolve_kv_dtype(kv_dtype)
-        layout = continuation_layout(config, kv_dtype=dtype)
+        layout = continuation_layout(config, kv_dtype=dtype, dflash=dflash)
         backing = PagedStateStorage.allocate(
             layout,
             page_specs(config, kv_dtype=dtype),
@@ -126,7 +149,13 @@ class ContinuationPool(PagedStateStorage):
             backing.reserved_backing,
             config,
             "fp8" if dtype == torch.float8_e4m3fn else "bf16",
+            bool(dflash),
         )
+
+    def draft_cache(self, layer: int, kind: str) -> torch.Tensor:
+        if not self.has_dflash:
+            raise ValueError("ContinuationPool was allocated without DFlash2 draft state")
+        return self.reserved_region(f"draft{layer}.{kind}")
 
     def cache(self, layer: int, kind: str) -> torch.Tensor:
         geometry = self.config.attention(layer)

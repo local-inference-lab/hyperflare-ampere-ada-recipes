@@ -13,7 +13,14 @@ from pathlib import Path
 
 import torch
 
-from ignition.components.capacity import batch_capacities, prefill_capacities, request_capacity
+from ignition.components.capacity import (
+    batch_capacities,
+    parallel_speculative_shapes,
+    prefill_capacities,
+    request_capacity,
+    serving_modes,
+    speculative_token_capacity,
+)
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
@@ -50,15 +57,20 @@ from hyperflare_ampere_ada_recipes.components.paged_runtime import (
     PreparedResume,
     SingleGpuSession,
 )
+from hyperflare_ampere_ada_recipes.components.speculation import SpeculativeRngState
 from .config import ModelConfig, PAGE_TOKENS
 from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch, SoftcappedHeadProjection
+from .dflash import DFlashRoundContext, PreparedContext, PreparedDFlashRound
+from .draft_config import DraftConfig
+from .draft_weights import DraftWeights
 from .frontend import prepare_frontend, runtime_assets
 from .pool import ContinuationPool, continuation_layout, page_bytes, resolve_kv_dtype
 from .recipe import MuseGlimmerParameters, RECIPE, _LOW_VRAM_HEADROOM_MAX_BYTES
 from .weights import ModelWeights, transient_storage_context
 
 _DEFAULT_HUMMING_LOCK_ELEMENTS = 131_072
+_DFLASH_DRAFT_REGIONS = tuple(f"draft{layer}.{kind}" for layer in range(5) for kind in ("key", "value"))
 
 
 def _is_low_vram_discrete_gpu(device: torch.device) -> bool:
@@ -74,10 +86,33 @@ class PreparationConfig(BasePreparationConfig):
 
     parameters: MuseGlimmerParameters = RECIPE.parameters
     devices: tuple[int, ...] = (0,)
+    draft_snapshot: Path | None = None
 
     @property
     def kv_cache_dtype(self) -> str:
         return self.parameters.kv_cache_dtype.dtype
+
+    @property
+    def dflash(self) -> bool:
+        return self.parameters.speculation is not None
+
+    @property
+    def speculative_round_shapes(self) -> tuple[tuple[int, int, int], ...]:
+        if not self.dflash:
+            return ()
+        return parallel_speculative_shapes(
+            self.max_active,
+            self.speculative_widths,
+            self.speculative_token_capacity,
+            self.speculative_graph_budget,
+            fixed_width=self.speculative_fixed_width,
+        )
+
+    @property
+    def completion_token_capacity(self) -> int:
+        if not self.dflash:
+            return 1
+        return max((width for _, width, _ in self.speculative_round_shapes), default=1)
 
     def __post_init__(self) -> None:
         if not isinstance(self.parameters, MuseGlimmerParameters):
@@ -92,6 +127,18 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("Muse-Glimmer prefill chunk must be 64-aligned and fit the context")
         if self.snapshot_budget_bytes <= 0 or self.headroom_bytes < 0:
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
+        if self.dflash:
+            if self.draft_snapshot is None:
+                raise ValueError("Muse-Glimmer DFlash2 speculation requires draft_snapshot")
+            if max(self.speculative_widths, default=1) > 16:
+                raise ValueError("Muse-Glimmer DFlash2 supports at most 15 draft tokens (width <= 16)")
+            if self.speculative_fixed_width is not None and (
+                type(self.speculative_fixed_width) is not int
+                or self.speculative_fixed_width not in self.speculative_widths
+            ):
+                raise ValueError("fixed speculative width must belong to configured speculative widths")
+            if self.mtp_only and (max(self.speculative_widths, default=1) <= 1 or self.speculative_fixed_width == 1):
+                raise ValueError("--mtp-only requires enabled DFlash2 speculation with positive draft depth")
 
 
 @torch.no_grad()
@@ -117,7 +164,9 @@ def prepare(
 
     session: RecordedPreparationSession | SingleGpuSession | None = None
     weights: ModelWeights | None = None
+    draft_weights: DraftWeights | None = None
     is_exl3 = False
+    need_recorded_session = False
     try:
         with capture_capabilities(config.preparation_capabilities):
             with phase(progress, "Inspect checkpoint"):
@@ -126,11 +175,23 @@ def prepare(
                 ckpt_config = ModelConfig.load(manifest.metadata_path)
                 is_exl3 = ckpt_config.weights_format == "exl3"
                 host_embed = is_exl3
+                draft_format: str | None = None
+                draft_headers: list[str] = []
+                if config.dflash:
+                    assert config.draft_snapshot is not None
+                    draft_snap = Path(config.draft_snapshot).resolve()
+                    draft_manifest = inspect_indexed_checkpoint(draft_snap)
+                    draft_headers = [s.header_sha256 for s in draft_manifest.shards]
+                    draft_cfg = DraftConfig.load(draft_snap, ckpt_config)
+                    draft_format = draft_cfg.weights_format
+                    del draft_manifest
 
+            draft_needs_humming = draft_format in ("int4", "nvfp4")
+            need_recorded_session = is_exl3 or (draft_format == "exl3")
             shared_locks = (
-                None
-                if is_exl3
-                else persistent_empty((_DEFAULT_HUMMING_LOCK_ELEMENTS,), torch.int32, device).zero_()
+                persistent_empty((_DEFAULT_HUMMING_LOCK_ELEMENTS,), torch.int32, device).zero_()
+                if (not is_exl3 or draft_needs_humming)
+                else None
             )
 
             with phase(progress, "Load model weights"):
@@ -143,9 +204,19 @@ def prepare(
                     host_embed=host_embed,
                 )
             del manifest
+            if config.dflash:
+                assert config.draft_snapshot is not None
+                with phase(progress, "Load DFlash2 assistant weights"):
+                    draft_weights = DraftWeights.load(
+                        config.draft_snapshot,
+                        weights.config,
+                        device,
+                        locks=shared_locks,
+                        progress=progress,
+                    )
             release_unused()
 
-            layout = continuation_layout(weights.config, kv_dtype=kv_dtype)
+            layout = continuation_layout(weights.config, kv_dtype=kv_dtype, dflash=config.dflash)
             snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
             if snapshots < 1:
                 raise ValueError("snapshot budget must hold one complete Muse-Glimmer continuation")
@@ -166,7 +237,10 @@ def prepare(
                         headers=headers,
                         kv_dtype=kv_dtype_name,
                         host_embed=host_embed,
-                        contract="muse-glimmer.ampere-ada.text.v2",
+                        dflash=config.dflash,
+                        draft_format=draft_format,
+                        draft_headers=draft_headers,
+                        contract="muse-glimmer.ampere-ada.text.v3" if config.dflash else "muse-glimmer.ampere-ada.text.v2",
                     ),
                     sort_keys=True,
                 ).encode()
@@ -183,6 +257,7 @@ def prepare(
                     maximum_rows=total_memory // layout.row_bytes,
                     backed_slots=None if core_storage is None else min(state_rows + 1, 1 + 2 * slots),
                     kv_dtype=kv_dtype,
+                    dflash=config.dflash,
                 )
                 vocabulary = weights.config.vocabulary
                 requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
@@ -191,10 +266,13 @@ def prepare(
                 commands = StateCommands.allocate(device, capacity=slots)
                 frame = persistent_zeros((1,), torch.int32, device)
                 sequence = persistent_zeros((1,), torch.int64, device)
-                completion = CompletionOutputs.allocate((2, slots, VECTOR_TOKENS_FIELD + 1), device=device)
+                completion = CompletionOutputs.allocate(
+                    (2, slots, VECTOR_TOKENS_FIELD + config.completion_token_capacity),
+                    device=device,
+                )
 
                 fa2_workspace = FlashInferFA2Workspace(device)
-                if is_exl3:
+                if need_recorded_session:
                     session = RecordedPreparationSession(
                         compile_workers=config.compile_workers,
                         autotune_effort=config.autotune_effort,
@@ -214,13 +292,14 @@ def prepare(
 
                 graph_buffers = GraphBufferPool(device, chunk_bytes=2 << 20)
                 private_buffers = GraphBufferPool(device, chunk_bytes=2 << 20)
+                prefill_cursor = graph_buffers.cursor()
                 prefill_storage = Scratch.allocate(
                     weights.config,
                     config.prefill_chunk_size,
                     1,
                     device,
                     kv_dtype=kv_dtype,
-                    buffers=graph_buffers.cursor(),
+                    buffers=prefill_cursor,
                     fused=fused_projections,
                     include_window=True,
                     exl3=is_exl3,
@@ -236,6 +315,82 @@ def prepare(
                     include_window=False,
                     exl3=is_exl3,
                 )
+
+                prefill_context: PreparedContext | None = None
+                verify_context: PreparedContext | None = None
+                verify_storage: Scratch | None = None
+                verify_kv_records: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = None
+                dflash_ctx: DFlashRoundContext | None = None
+                spec_round_base_cursor = None
+                round_shapes = config.speculative_round_shapes
+                if config.dflash:
+                    assert draft_weights is not None
+                    prefill_context = PreparedContext(
+                        draft_weights,
+                        pool,
+                        max_tokens=config.prefill_chunk_size,
+                        device=device,
+                        locks=shared_locks,
+                        buffers=prefill_cursor,
+                        session=session,
+                        name_prefix="dflash.prefill_ctx.",
+                    )
+                    max_verify_batch = max((b for b, _, _ in round_shapes), default=slots)
+                    max_verify_width = max((w for _, w, _ in round_shapes), default=1)
+                    max_packed_tokens = max((p for _, _, p in round_shapes), default=slots)
+                    spec_cursor = graph_buffers.cursor()
+                    verify_storage = Scratch.allocate(
+                        weights.config,
+                        max_packed_tokens,
+                        max_packed_tokens,
+                        device,
+                        requests=max_verify_batch,
+                        max_row_tokens=max_verify_width,
+                        kv_dtype=kv_dtype,
+                        buffers=spec_cursor,
+                        fused=fused_projections,
+                        include_window=True,
+                        exl3=is_exl3,
+                    )
+                    verify_kv_records = {}
+                    for layer_idx in range(weights.config.layers):
+                        geom = weights.config.attention(layer_idx)
+                        if geom.window > 0:
+                            verify_kv_records[layer_idx] = (
+                                spec_cursor.zeros((max_packed_tokens, geom.kv_heads, geom.key_dim), torch.bfloat16),
+                                spec_cursor.zeros((max_packed_tokens, geom.kv_heads, geom.value_dim), torch.bfloat16),
+                            )
+                    verify_context = PreparedContext(
+                        draft_weights,
+                        pool,
+                        max_tokens=max_packed_tokens,
+                        device=device,
+                        locks=shared_locks,
+                        buffers=spec_cursor,
+                        session=session,
+                        name_prefix="dflash.verify_ctx.",
+                    )
+                    spec_round_base_cursor = spec_cursor
+                    rng = SpeculativeRngState.allocate(device, capacity=slots)
+                    draft_offset = persistent_zeros((slots,), torch.int64, device)
+                    draft_generation = persistent_zeros((slots,), torch.int64, device)
+                    dflash_ctx = DFlashRoundContext(
+                        weights=weights,
+                        draft_weights=draft_weights,
+                        pool=pool,
+                        requests=requests,
+                        inputs=inputs,
+                        completion=completion,
+                        frame=frame,
+                        sequence=sequence,
+                        rng=rng,
+                        draft_offset=draft_offset,
+                        draft_generation=draft_generation,
+                        fa2_workspace=fa2_workspace,
+                        locks=shared_locks,
+                        session=session,
+                    )
+
                 buffers = dict(
                     inputs.buffers(),
                     **commands.buffers(),
@@ -251,10 +406,14 @@ def prepare(
 
             forwards, signatures, metadata = {}, {}, {}
             fa2_ops: list[FlashInferFA2PagedAttention] = []
+            dflash_rounds: list[PreparedDFlashRound] = []
+            dflash_contexts: list[PreparedContext] = []
             prefills = prefill_capacities(config.prefill_chunk_size)
             batches = batch_capacities(config.max_active)
+            graph_modes = serving_modes(config.dflash, config.mtp_only)
             prefill_inputs = (*inputs.buffers(), "sampling_grammar_mask")
             decode_inputs = tuple(name for name in prefill_inputs if name != "token_ids")
+            spec_inputs = decode_inputs
             row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
 
             first_swa = next(i for i in range(weights.config.layers) if weights.config.attention(i).window > 0)
@@ -269,184 +428,335 @@ def prepare(
             global_v = pool.cache(first_global, "value")
 
             with phase(progress, "Construct graph catalog"):
-                for capacity in prefills:
-                    name = f"prefill{capacity}"
-                    private = private_buffers.cursor()
-                    m = metadata[name] = Metadata.allocate(capacity, 1, blocks, device, buffers=private)
-                    swa_attn = FlashInferFA2PagedAttention(
-                        num_qo_heads=swa_geom.heads,
-                        num_kv_heads=swa_geom.kv_heads,
-                        head_dim_qk=swa_geom.key_dim,
-                        head_dim_vo=swa_geom.value_dim,
-                        page_size=PAGE_TOKENS,
-                        max_tokens=capacity,
-                        batch_size=1,
-                        max_pages=int(swa_prefill_k.shape[0]),
-                        workspace=fa2_workspace,
-                        k_cache_sample=swa_prefill_k,
-                        v_cache_sample=swa_prefill_v,
-                        q_dtype=torch.bfloat16,
-                        kv_dtype=kv_dtype,
-                        causal=True,
-                        window_left=swa_geom.window - 1,
-                    )
-                    global_attn = FlashInferFA2PagedAttention(
-                        num_qo_heads=global_geom.heads,
-                        num_kv_heads=global_geom.kv_heads,
-                        head_dim_qk=global_geom.key_dim,
-                        head_dim_vo=global_geom.value_dim,
-                        page_size=PAGE_TOKENS,
-                        max_tokens=capacity,
-                        batch_size=1,
-                        max_pages=blocks,
-                        workspace=fa2_workspace,
-                        k_cache_sample=global_k,
-                        v_cache_sample=global_v,
-                        q_dtype=torch.bfloat16,
-                        kv_dtype=kv_dtype,
-                        causal=True,
-                        window_left=-1,
-                    )
-                    fa2_ops.extend((swa_attn, global_attn))
-                    decoder = PreparedDecoder(
-                        weights,
-                        prefill_storage.rows(capacity, 1),
-                        m,
-                        pool,
-                        fa2_workspace,
-                        mode="prefill",
-                        locks=shared_locks,
-                        swa_attention=swa_attn,
-                        global_attention=global_attn,
-                        session=session,
-                        name_prefix=f"{name}.",
-                    )
-                    batch = PreparedBatch(inputs, requests, m, mode="prefill", pool=pool)
-                    forwards[name] = PreparedGeneration(
-                        decoder, batch, completion, frame, sequence, session=session
-                    )
-                    signatures[name] = GraphSignature("prefill", 1, capacity, prefill_inputs, speculation_enabled=False)
+                for enabled in graph_modes:
+                    suffix = "-no-mtp" if config.dflash and not enabled else ""
+                    for capacity in prefills:
+                        name = f"prefill{capacity}" + suffix
+                        private = private_buffers.cursor()
+                        m = metadata[name] = Metadata.allocate(capacity, 1, blocks, device, buffers=private)
+                        swa_attn = FlashInferFA2PagedAttention(
+                            num_qo_heads=swa_geom.heads,
+                            num_kv_heads=swa_geom.kv_heads,
+                            head_dim_qk=swa_geom.key_dim,
+                            head_dim_vo=swa_geom.value_dim,
+                            page_size=PAGE_TOKENS,
+                            max_tokens=capacity,
+                            batch_size=1,
+                            max_pages=int(swa_prefill_k.shape[0]),
+                            workspace=fa2_workspace,
+                            k_cache_sample=swa_prefill_k,
+                            v_cache_sample=swa_prefill_v,
+                            q_dtype=torch.bfloat16,
+                            kv_dtype=kv_dtype,
+                            causal=True,
+                            window_left=swa_geom.window - 1,
+                        )
+                        global_attn = FlashInferFA2PagedAttention(
+                            num_qo_heads=global_geom.heads,
+                            num_kv_heads=global_geom.kv_heads,
+                            head_dim_qk=global_geom.key_dim,
+                            head_dim_vo=global_geom.value_dim,
+                            page_size=PAGE_TOKENS,
+                            max_tokens=capacity,
+                            batch_size=1,
+                            max_pages=blocks,
+                            workspace=fa2_workspace,
+                            k_cache_sample=global_k,
+                            v_cache_sample=global_v,
+                            q_dtype=torch.bfloat16,
+                            kv_dtype=kv_dtype,
+                            causal=True,
+                            window_left=-1,
+                        )
+                        fa2_ops.extend((swa_attn, global_attn))
+                        step_prefill_ctx = None
+                        if enabled and prefill_context is not None:
+                            if draft_format == "exl3" and capacity != config.prefill_chunk_size:
+                                step_prefill_ctx = PreparedContext(
+                                    draft_weights,
+                                    pool,
+                                    max_tokens=capacity,
+                                    device=device,
+                                    locks=shared_locks,
+                                    shared_buffers=prefill_context.shared_buffers_for(capacity),
+                                    session=session,
+                                    name_prefix=f"{name}.dflash_ctx.",
+                                )
+                                dflash_contexts.append(step_prefill_ctx)
+                            else:
+                                step_prefill_ctx = prefill_context
+                        decoder = PreparedDecoder(
+                            weights,
+                            prefill_storage.rows(capacity, 1),
+                            m,
+                            pool,
+                            fa2_workspace,
+                            mode="prefill",
+                            locks=shared_locks,
+                            swa_attention=swa_attn,
+                            global_attention=global_attn,
+                            session=session,
+                            name_prefix=f"{name}.",
+                            target_layers=(
+                                draft_weights.config.target_layer_ids
+                                if (enabled and draft_weights is not None)
+                                else ()
+                            ),
+                            dflash_context=step_prefill_ctx,
+                        )
+                        batch_op = PreparedBatch(inputs, requests, m, mode="prefill", pool=pool)
+                        forwards[name] = PreparedGeneration(
+                            decoder, batch_op, completion, frame, sequence, session=session
+                        )
+                        signatures[name] = GraphSignature(
+                            "prefill", 1, capacity, prefill_inputs, speculation_enabled=enabled
+                        )
 
-                for capacity in reversed(batches):
-                    name = f"decode{capacity}"
-                    private = private_buffers.cursor()
-                    m = metadata[name] = Metadata.allocate(capacity, capacity, blocks, device, buffers=private)
-                    swa_attn = FlashInferFA2PagedAttention(
-                        num_qo_heads=swa_geom.heads,
-                        num_kv_heads=swa_geom.kv_heads,
-                        head_dim_qk=swa_geom.key_dim,
-                        head_dim_vo=swa_geom.value_dim,
-                        page_size=PAGE_TOKENS,
-                        max_tokens=capacity,
-                        batch_size=capacity,
-                        max_pages=swa_geom.window // PAGE_TOKENS,
-                        workspace=fa2_workspace,
-                        k_cache_sample=swa_decode_k,
-                        v_cache_sample=swa_decode_v,
-                        q_dtype=torch.bfloat16,
-                        kv_dtype=kv_dtype,
-                        causal=True,
-                        window_left=swa_geom.window - 1,
+                    if not enabled:
+                        for capacity in reversed(batches):
+                            name = f"decode{capacity}"
+                            private = private_buffers.cursor()
+                            m = metadata[name] = Metadata.allocate(capacity, capacity, blocks, device, buffers=private)
+                            swa_attn = FlashInferFA2PagedAttention(
+                                num_qo_heads=swa_geom.heads,
+                                num_kv_heads=swa_geom.kv_heads,
+                                head_dim_qk=swa_geom.key_dim,
+                                head_dim_vo=swa_geom.value_dim,
+                                page_size=PAGE_TOKENS,
+                                max_tokens=capacity,
+                                batch_size=capacity,
+                                max_pages=swa_geom.window // PAGE_TOKENS,
+                                workspace=fa2_workspace,
+                                k_cache_sample=swa_decode_k,
+                                v_cache_sample=swa_decode_v,
+                                q_dtype=torch.bfloat16,
+                                kv_dtype=kv_dtype,
+                                causal=True,
+                                window_left=swa_geom.window - 1,
+                            )
+                            global_attn = FlashInferFA2PagedAttention(
+                                num_qo_heads=global_geom.heads,
+                                num_kv_heads=global_geom.kv_heads,
+                                head_dim_qk=global_geom.key_dim,
+                                head_dim_vo=global_geom.value_dim,
+                                page_size=PAGE_TOKENS,
+                                max_tokens=capacity,
+                                batch_size=capacity,
+                                max_pages=blocks,
+                                workspace=fa2_workspace,
+                                k_cache_sample=global_k,
+                                v_cache_sample=global_v,
+                                q_dtype=torch.bfloat16,
+                                kv_dtype=kv_dtype,
+                                causal=True,
+                                window_left=-1,
+                            )
+                            fa2_ops.extend((swa_attn, global_attn))
+                            decoder = PreparedDecoder(
+                                weights,
+                                decode_storage.rows(capacity, capacity),
+                                m,
+                                pool,
+                                fa2_workspace,
+                                mode="decode",
+                                locks=shared_locks,
+                                swa_attention=swa_attn,
+                                global_attention=global_attn,
+                                session=session,
+                                name_prefix=f"{name}.",
+                            )
+                            batch_op = PreparedBatch(inputs, requests, m, mode="decode", pool=pool)
+                            forwards[name] = PreparedGeneration(
+                                decoder, batch_op, completion, frame, sequence, session=session
+                            )
+                            signatures[name] = GraphSignature(
+                                "decode", capacity, 1, decode_inputs, speculation_enabled=False
+                            )
+
+                if config.dflash:
+                    assert (
+                        dflash_ctx is not None
+                        and draft_weights is not None
+                        and verify_storage is not None
+                        and verify_context is not None
+                        and verify_kv_records is not None
+                        and spec_round_base_cursor is not None
                     )
-                    global_attn = FlashInferFA2PagedAttention(
-                        num_qo_heads=global_geom.heads,
-                        num_kv_heads=global_geom.kv_heads,
-                        head_dim_qk=global_geom.key_dim,
-                        head_dim_vo=global_geom.value_dim,
-                        page_size=PAGE_TOKENS,
-                        max_tokens=capacity,
-                        batch_size=capacity,
-                        max_pages=blocks,
-                        workspace=fa2_workspace,
-                        k_cache_sample=global_k,
-                        v_cache_sample=global_v,
-                        q_dtype=torch.bfloat16,
-                        kv_dtype=kv_dtype,
-                        causal=True,
-                        window_left=-1,
-                    )
-                    fa2_ops.extend((swa_attn, global_attn))
-                    decoder = PreparedDecoder(
-                        weights,
-                        decode_storage.rows(capacity, capacity),
-                        m,
-                        pool,
-                        fa2_workspace,
-                        mode="decode",
-                        locks=shared_locks,
-                        swa_attention=swa_attn,
-                        global_attention=global_attn,
-                        session=session,
-                        name_prefix=f"{name}.",
-                    )
-                    batch = PreparedBatch(inputs, requests, m, mode="decode", pool=pool)
-                    forwards[name] = PreparedGeneration(
-                        decoder, batch, completion, frame, sequence, session=session
-                    )
-                    signatures[name] = GraphSignature("decode", capacity, 1, decode_inputs, speculation_enabled=False)
+                    swa_verify_k = verify_storage.attention.window_key
+                    swa_verify_v = verify_storage.attention.window_value
+                    assert swa_verify_k is not None and swa_verify_v is not None
+                    verify_ctx_by_tokens: dict[int, PreparedContext] = {verify_context.max_tokens: verify_context}
+                    for b_cap, width, packed_tokens in sorted(
+                        round_shapes, key=lambda s: (s[2], s[0], s[1]), reverse=True
+                    ):
+                        name = f"decode{b_cap}w{width}" if packed_tokens == b_cap * width else f"decode{b_cap}w{width}p{packed_tokens}"
+                        private = private_buffers.cursor()
+                        m = metadata[name] = Metadata.allocate(
+                            packed_tokens, b_cap, blocks, device, buffers=private, samples=packed_tokens
+                        )
+                        pages_per_row = int(swa_verify_k.shape[0]) // b_cap
+                        swa_attn = FlashInferFA2PagedAttention(
+                            num_qo_heads=swa_geom.heads,
+                            num_kv_heads=swa_geom.kv_heads,
+                            head_dim_qk=swa_geom.key_dim,
+                            head_dim_vo=swa_geom.value_dim,
+                            page_size=PAGE_TOKENS,
+                            max_tokens=packed_tokens,
+                            batch_size=b_cap,
+                            max_pages=pages_per_row,
+                            workspace=fa2_workspace,
+                            k_cache_sample=swa_verify_k,
+                            v_cache_sample=swa_verify_v,
+                            q_dtype=torch.bfloat16,
+                            kv_dtype=kv_dtype,
+                            causal=True,
+                            window_left=swa_geom.window - 1,
+                        )
+                        global_attn = FlashInferFA2PagedAttention(
+                            num_qo_heads=global_geom.heads,
+                            num_kv_heads=global_geom.kv_heads,
+                            head_dim_qk=global_geom.key_dim,
+                            head_dim_vo=global_geom.value_dim,
+                            page_size=PAGE_TOKENS,
+                            max_tokens=packed_tokens,
+                            batch_size=b_cap,
+                            max_pages=blocks,
+                            workspace=fa2_workspace,
+                            k_cache_sample=global_k,
+                            v_cache_sample=global_v,
+                            q_dtype=torch.bfloat16,
+                            kv_dtype=kv_dtype,
+                            causal=True,
+                            window_left=-1,
+                        )
+                        fa2_ops.extend((swa_attn, global_attn))
+                        verify_decoder = PreparedDecoder(
+                            weights,
+                            verify_storage.rows(packed_tokens, packed_tokens),
+                            m,
+                            pool,
+                            fa2_workspace,
+                            mode="verify",
+                            locks=shared_locks,
+                            swa_attention=swa_attn,
+                            global_attention=global_attn,
+                            verify_kv_records=verify_kv_records,
+                            session=session,
+                            name_prefix=f"{name}.",
+                            target_layers=draft_weights.config.target_layer_ids,
+                        )
+                        round_cursor = spec_round_base_cursor.fork()
+                        step_verify_ctx = verify_context
+                        if draft_format == "exl3":
+                            cached_ctx = verify_ctx_by_tokens.get(packed_tokens)
+                            if cached_ctx is None:
+                                cached_ctx = PreparedContext(
+                                    draft_weights,
+                                    pool,
+                                    max_tokens=packed_tokens,
+                                    device=device,
+                                    locks=shared_locks,
+                                    shared_buffers=verify_context.shared_buffers_for(packed_tokens),
+                                    session=session,
+                                    name_prefix=f"dflash.verify_ctx.p{packed_tokens}.",
+                                )
+                                verify_ctx_by_tokens[packed_tokens] = cached_ctx
+                                dflash_contexts.append(cached_ctx)
+                            step_verify_ctx = cached_ctx
+                        round_op = PreparedDFlashRound(
+                            dflash_ctx,
+                            verify_decoder,
+                            m,
+                            step_verify_ctx,
+                            batch=b_cap,
+                            width=width,
+                            packed_tokens=packed_tokens,
+                            head_linear=weights.head,
+                            buffers=round_cursor,
+                            name_prefix=f"{name}.",
+                        )
+                        dflash_rounds.append(round_op)
+                        forwards[name] = round_op
+                        signatures[name] = GraphSignature(
+                            "speculative",
+                            b_cap,
+                            width,
+                            spec_inputs,
+                            speculation_enabled=True,
+                            packed_token_capacity=packed_tokens,
+                            draft_tokens=width - 1,
+                        )
 
                 c = weights.config.text
-                for capacity in reversed(batches):
-                    resume_name = f"resume{capacity}"
-                    resume_hidden = decode_storage.hidden[:capacity]
-                    resume_logits = decode_storage.logits[:capacity]
-                    resume_padded = (
-                        None if decode_storage.logits_padded is None else decode_storage.logits_padded[:capacity]
-                    )
-                    head_proj = SoftcappedHeadProjection(
-                        weights.head,
-                        resume_logits,
-                        output_multiplier=float(c["output_multiplier"]),
-                        softcap=float(c["final_logit_softcapping"]),
-                        hidden_buffer=resume_hidden,
-                        padded_buffer=resume_padded,
-                        locks=shared_locks,
-                        session=session,
-                        name=f"{resume_name}.lm_head",
-                    )
-                    forwards[resume_name] = PreparedResume(
-                        requests,
-                        pool,
-                        inputs,
-                        head_proj,
-                        completion,
-                        frame,
-                        sequence,
-                        rows=capacity,
-                        hidden=resume_hidden,
-                        logits=resume_logits,
-                        session=session,
-                    )
-                    signatures[resume_name] = GraphSignature(
-                        "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), speculation_enabled=False
-                    )
-                    for mode in ("init", "restore", "snapshot"):
-                        mname = f"{mode}{capacity}"
-                        forwards[mname] = PreparedMaintenance(
-                            mode,
+                for enabled in graph_modes:
+                    suffix = "-no-mtp" if config.dflash and not enabled else ""
+                    excluded = _DFLASH_DRAFT_REGIONS if (config.dflash and not enabled) else ()
+                    for capacity in reversed(batches):
+                        resume_name = f"resume{capacity}" + suffix
+                        resume_hidden = decode_storage.hidden[:capacity]
+                        resume_logits = decode_storage.logits[:capacity]
+                        resume_padded = (
+                            None if decode_storage.logits_padded is None else decode_storage.logits_padded[:capacity]
+                        )
+                        head_proj = SoftcappedHeadProjection(
+                            weights.head,
+                            resume_logits,
+                            output_multiplier=float(c["output_multiplier"]),
+                            softcap=float(c["final_logit_softcapping"]),
+                            hidden_buffer=resume_hidden,
+                            padded_buffer=resume_padded,
+                            locks=shared_locks,
+                            session=session,
+                            name=f"{resume_name}.lm_head",
+                        )
+                        forwards[resume_name] = PreparedResume(
                             requests,
                             pool,
-                            commands,
                             inputs,
+                            head_proj,
                             completion,
                             frame,
                             sequence,
-                            capacity=capacity,
-                            page_tokens=PAGE_TOKENS,
-                            admission_buffers=admission,
+                            rows=capacity,
+                            hidden=resume_hidden,
+                            logits=resume_logits,
+                            session=session,
                         )
-                        fields = (
-                            row_inputs
-                            if mode == "snapshot"
-                            else ("request_state_rows", *admission.__dataclass_fields__)
-                        )
-                        signatures[mname] = GraphSignature(
-                            mode,
+                        signatures[resume_name] = GraphSignature(
+                            "resume",
                             capacity,
                             1,
-                            (*fields, "page_tables", *commands.buffers()),
-                            speculation_enabled=False,
+                            (*row_inputs, "sampling_grammar_mask"),
+                            speculation_enabled=enabled,
                         )
+                        for mode in ("init", "restore", "snapshot"):
+                            mname = f"{mode}{capacity}" + suffix
+                            forwards[mname] = PreparedMaintenance(
+                                mode,
+                                requests,
+                                pool,
+                                commands,
+                                inputs,
+                                completion,
+                                frame,
+                                sequence,
+                                capacity=capacity,
+                                page_tokens=PAGE_TOKENS,
+                                admission_buffers=None if mode == "snapshot" else admission,
+                                excluded_regions=excluded,
+                            )
+                            fields = (
+                                row_inputs
+                                if mode == "snapshot"
+                                else ("request_state_rows", *admission.__dataclass_fields__)
+                            )
+                            signatures[mname] = GraphSignature(
+                                mode,
+                                capacity,
+                                1,
+                                (*fields, "page_tables", *commands.buffers()),
+                                speculation_enabled=enabled,
+                            )
 
             tuning = None
             if isinstance(session, RecordedPreparationSession):
@@ -464,7 +774,7 @@ def prepare(
             graph_pool = None if core_storage is None else core_storage.graph_pool.id
             compile_scope = (
                 worker_device_bytes_override(256 << 20)
-                if (is_exl3 and low_vram_discrete)
+                if (need_recorded_session and low_vram_discrete)
                 else nullcontext()
             )
             with compile_scope:
@@ -490,7 +800,7 @@ def prepare(
 
             assets = runtime_assets(snapshot)
             frontend = prepare_frontend(snapshot, eos_token_ids=weights.config.text["eos_token_id"])
-            server_config = dict(
+            server_config: dict[str, object] = dict(
                 identity=identity,
                 model_id=snapshot.name,
                 max_sequence_tokens=config.context,
@@ -507,16 +817,31 @@ def prepare(
                     buffers,
                     pool,
                     vocabulary=vocabulary,
+                    draft_lag=0 if config.dflash else None,
                     kv_dtype=kv_dtype,
                 ),
             )
+            if config.dflash:
+                captured_widths = tuple(sorted({width for _, width, _ in config.speculative_round_shapes}))
+                server_config.update(
+                    speculative_widths=captured_widths,
+                    speculative_token_capacity=speculative_token_capacity(
+                        config.max_active,
+                        max(captured_widths, default=1),
+                        config.speculative_token_capacity,
+                    ),
+                    speculative_fixed_width=config.speculative_fixed_width,
+                )
+
             free, total = torch.cuda.mem_get_info(device)
             p_bytes = page_bytes(weights.config, kv_dtype=kv_dtype)
+            draft_bytes = 0 if draft_weights is None else draft_weights.allocated_bytes
             memory = dict(
                 rank=0,
                 world_size=1,
                 device=config.devices[0],
-                weights_bytes=weights.allocated_bytes,
+                weights_bytes=weights.allocated_bytes + draft_bytes,
+                draft_weights_bytes=draft_bytes,
                 mapped_host_bytes=weights.mapped_host_bytes,
                 offloaded_bytes=0,
                 continuation_bytes=pool.backing.nbytes,
@@ -528,6 +853,7 @@ def prepare(
                 page_tokens=PAGE_TOKENS,
                 kv_bytes=pages * p_bytes,
                 kv_dtype=kv_dtype_name,
+                dflash=config.dflash,
                 completion_output_bytes=completion.nbytes,
                 graphs=len(graphs),
                 graph_buffer_bytes=graph_buffers.nbytes,
@@ -542,6 +868,7 @@ def prepare(
             disposable = [
                 prefill_storage,
                 decode_storage,
+                verify_storage,
                 metadata,
                 graph_buffers.chunks,
                 private_buffers.chunks,
@@ -549,7 +876,20 @@ def prepare(
                 *([] if shared_locks is None else [shared_locks]),
                 *exl3_disposable_tensors(session),
                 [getattr(op.wrapper, "_kv_lens_buffer", None) for op in fa2_ops],
+                *([] if prefill_context is None else prefill_context.disposable_tensors()),
+                *([] if verify_context is None else verify_context.disposable_tensors()),
+                *(t for rnd in dflash_rounds for t in rnd.disposable_tensors()),
             ]
+
+            weight_roots: dict[str, object] = {"weights": weights}
+            weight_components: dict[str, str] = {
+                "weights.embedding": "embedding",
+                "weights.norm": "norm",
+                "weights.head": "head",
+            }
+            if draft_weights is not None:
+                weight_roots["draft"] = draft_weights
+                weight_components["draft"] = "draft"
 
             class _SessionCleanup:
                 def __init__(self, active_session) -> None:
@@ -560,10 +900,10 @@ def prepare(
 
             close_resources = (
                 *weights.host_resources,
-                *(() if not is_exl3 else (_SessionCleanup(session),)),
+                *(() if not need_recorded_session else (_SessionCleanup(session),)),
             )
             return PreparedModel(
-                rebuild_weights=declare_weights(weights, components=("embedding", "norm", "head")),
+                rebuild_weights=declare_weights(weight_roots, components=weight_components),
                 device=config.devices[0],
                 graphs=graphs,
                 buffers=buffers,
@@ -577,6 +917,7 @@ def prepare(
                     item
                     for item in (
                         weights,
+                        draft_weights,
                         pool,
                         requests,
                         inputs,
@@ -588,6 +929,12 @@ def prepare(
                         forwards,
                         prefill_storage,
                         decode_storage,
+                        verify_storage,
+                        prefill_context,
+                        verify_context,
+                        tuple(dflash_contexts),
+                        dflash_ctx,
+                        tuple(dflash_rounds),
                         metadata,
                         compiled,
                         stream,

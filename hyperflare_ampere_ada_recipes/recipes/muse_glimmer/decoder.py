@@ -58,6 +58,8 @@ class Scratch:
         samples: int,
         device: torch.device | str,
         *,
+        requests: int | None = None,
+        max_row_tokens: int = 0,
         kv_dtype: torch.dtype | str = torch.bfloat16,
         buffers=None,
         fused: bool = True,
@@ -80,7 +82,8 @@ class Scratch:
             config,
             tokens,
             device,
-            requests=samples,
+            requests=samples if requests is None else requests,
+            max_row_tokens=max_row_tokens,
             kv_dtype=kv_dtype,
             buffers=attention_cursor,
             fused=fused,
@@ -323,14 +326,20 @@ class PreparedDecoder:
         swa_attention: FlashInferFA2PagedAttention | None = None,
         global_attention: FlashInferFA2PagedAttention | None = None,
         shared_head=None,
+        verify_kv_records: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = None,
         session=None,
         name_prefix: str = "",
+        target_layers: tuple[int, ...] = (),
+        dflash_context=None,
     ) -> None:
         self.weights = weights
         self.scratch = scratch
         self.metadata = metadata
         self.pool = pool
         self.mode = mode
+        self.target_layers = tuple(int(i) for i in target_layers)
+        self._tap_slot_by_layer = {layer_idx: slot for slot, layer_idx in enumerate(self.target_layers)}
+        self.dflash_context = dflash_context
         c = weights.config.text
         device = scratch.embedding.device
         self.rms_norm_eps = float(c["rms_norm_eps"])
@@ -352,6 +361,7 @@ class PreparedDecoder:
                 mode=mode,
                 locks=locks,
                 attention=layer_attention,
+                verify_kv_record=None if verify_kv_records is None else verify_kv_records.get(index),
                 session=session,
                 name_prefix=name_prefix,
             )
@@ -412,7 +422,14 @@ class PreparedDecoder:
         )
         self.head_linear = self.head.head
 
-    def _build_step_context(self, m, tokens: int) -> StepAttentionContext:
+    def _build_step_context(
+        self,
+        m,
+        tokens: int,
+        *,
+        token_req_ids: torch.Tensor | None = None,
+        token_offsets: torch.Tensor | None = None,
+    ) -> StepAttentionContext:
         pos_clamped = m.positions.clamp_min(0)
         freq = pos_clamped.float()[:, None] * self.rope_inverse[None]
         cos = freq.cos().bfloat16()
@@ -423,7 +440,7 @@ class PreparedDecoder:
         global_slots = torch.where(
             m.positions >= 0,
             pages_tok.long() * PAGE_TOKENS + m.positions.remainder(PAGE_TOKENS).long(),
-            torch.full_like(m.positions, -1, dtype=torch.int64),
+            -1,
         )
         global_lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0).int()
 
@@ -435,7 +452,7 @@ class PreparedDecoder:
                 m.positions >= 0,
                 m.state_rows[m.requests].long() * (self.swa_row_stride * PAGE_TOKENS)
                 + m.positions.remainder(self.swa_window).long(),
-                torch.full_like(m.positions, -1, dtype=torch.int64),
+                -1,
             )
         else:
             swa_pages = None
@@ -454,10 +471,18 @@ class PreparedDecoder:
             swa_slots=swa_slots,
             swa_pages=swa_pages,
             swa_lengths=swa_lengths,
+            token_req_ids=token_req_ids,
+            token_offsets=token_offsets,
         )
 
-    def __call__(self, metadata=None) -> tuple[torch.Tensor, torch.Tensor]:
-        m = self.metadata if metadata is None else metadata
+    def _run_layers(
+        self,
+        m,
+        *,
+        token_req_ids: torch.Tensor | None = None,
+        token_offsets: torch.Tensor | None = None,
+        auxiliary_out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         tokens = m.token_ids.shape[0]
         safe_ids = m.token_ids.clamp(0, self.weights.embedding.shape[0] - 1)
         gathered = self.weights.embedding.index_select(0, safe_ids)
@@ -468,8 +493,11 @@ class PreparedDecoder:
         rmsnorm(residual, None, self.rms_norm_eps, residual, centered=False)
         rmsnorm(residual, self.weights.layers[0].input_norm, self.rms_norm_eps, normed, centered=True)
 
-        step_ctx = self._build_step_context(m, tokens)
+        step_ctx = self._build_step_context(
+            m, tokens, token_req_ids=token_req_ids, token_offsets=token_offsets
+        )
         num_layers = len(self.weights.layers)
+        hidden_dim = int(residual.shape[1])
         for index in range(num_layers):
             layer_w = self.weights.layers[index]
             attn = self.attentions[index]
@@ -508,6 +536,9 @@ class PreparedDecoder:
                 normed_out=normed if next_pre_w is not None else None,
                 pre_centered=True,
             )
+            if auxiliary_out is not None and index in self._tap_slot_by_layer:
+                slot = self._tap_slot_by_layer[index]
+                auxiliary_out[:tokens, slot * hidden_dim : (slot + 1) * hidden_dim].copy_(residual)
 
         samples = int(m.sample_indices.shape[0])
         sampled = rmsnorm(
@@ -519,3 +550,52 @@ class PreparedDecoder:
         )
         logits = self.head(sampled)
         return sampled, logits
+
+    def __call__(self, metadata=None) -> tuple[torch.Tensor, torch.Tensor]:
+        m = self.metadata if metadata is None else metadata
+        tokens = m.token_ids.shape[0]
+        aux_out = None
+        if self.dflash_context is not None and self.target_layers:
+            aux_out = self.dflash_context.aux_buf[:tokens]
+        sampled, logits = self._run_layers(m, auxiliary_out=aux_out)
+        if self.dflash_context is not None and aux_out is not None:
+            live = m.live_counts[0]
+            window_start = (live - self.dflash_context.config.window).clamp_min(0)
+            tok_idx = self.token_arange[:tokens]
+            active = (tok_idx >= window_start) & (tok_idx < live)
+            self.dflash_context.absorb(aux_out, m.positions, m.state_rows[m.requests], active)
+        return sampled, logits
+
+    def verify_forward(
+        self,
+        metadata,
+        *,
+        token_req_ids: torch.Tensor,
+        token_offsets: torch.Tensor,
+        auxiliary_out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self._run_layers(
+            metadata,
+            token_req_ids=token_req_ids,
+            token_offsets=token_offsets,
+            auxiliary_out=auxiliary_out,
+        )
+
+    def commit_verify_swa(
+        self,
+        *,
+        state_rows: torch.Tensor,
+        base_positions: torch.Tensor,
+        accepted_counts: torch.Tensor,
+        token_req_ids: torch.Tensor,
+        token_offsets: torch.Tensor,
+    ) -> None:
+        for attn in self.attentions:
+            if attn.geometry.window > 0:
+                attn.commit_verify(
+                    state_rows=state_rows,
+                    base_positions=base_positions,
+                    accepted_counts=accepted_counts,
+                    token_req_ids=token_req_ids,
+                    token_offsets=token_offsets,
+                )

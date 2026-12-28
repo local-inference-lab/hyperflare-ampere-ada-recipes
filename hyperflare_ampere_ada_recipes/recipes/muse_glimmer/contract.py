@@ -44,12 +44,30 @@ def prepare(
     pool,
     *,
     vocabulary: int,
+    draft_lag: int | None = None,
     kv_dtype: torch.dtype | str | None = None,
 ):
     resolved_kv = resolve_kv_dtype(getattr(pool, "kv_dtype", torch.bfloat16) if kv_dtype is None else kv_dtype)
     kinds = {s.kind for s in signatures.values()}
     inputs = {kind: c.text_inputs(kind) for kind in kinds}
+    for kind in ("decode", "speculative"):
+        if kind in inputs:
+            inputs[kind].pop("token_ids", None)
     continuation = c.state_view("state_pool", pool.layout.row_bytes)
+    consumed = pool.layout.region("consumed_tokens")
+    cursor = (
+        None
+        if draft_lag is None
+        else dict(
+            state=c.state_view(
+                "state_pool",
+                pool.layout.row_bytes,
+                offset=consumed.offset,
+                nbytes=consumed.nbytes,
+            ),
+            lag_tokens=draft_lag,
+        )
+    )
     regions = [
         c.history_region(buffers, f"cache.{name}", tensor, p.PAGED_KEY_VALUE)
         for name, tensor in pool.pages.items()
@@ -78,7 +96,7 @@ def prepare(
             inputs,
             continuation=continuation,
             pending=c.state_view("request_pending_token", 8),
-            cursor=None,
+            cursor=cursor,
         ),
         vision=None,
         frontend=FRONTEND,
