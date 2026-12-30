@@ -341,17 +341,21 @@ def test_planning_fit_and_kv_dtype_guards_across_sm80_sm86_sm89(monkeypatch, tmp
             fp8_params.kv_cache_dtype.validate(ctx)
         assert type(exc_kv.value) is UsageError
 
-    # TP > 1 fails closed.
+    # TP2 is available only for draft-free EXL3 plans; NVFP4 remains TP1.
+    plain_parameters = replace(ampere_recipe.parameters, speculation=None)
+    exl3_ckpt = recipe_registry.resolve("muse-glimmer-1.5-30b-exl3").checkpoint
     tp2_ctx = ParameterContext(
         recipe=ampere_recipe,
-        checkpoint=int4_ckpt,
-        root=ampere_recipe.parameters,
-        defaults=ampere_recipe.parameters,
+        checkpoint=exl3_ckpt,
+        root=plain_parameters,
+        defaults=plain_parameters,
         world_size=2,
         gpus=sm86 * 2,
     )
+    plain_parameters.validate(tp2_ctx)
+    nvfp4_tp2_ctx = replace(tp2_ctx, checkpoint=nvfp4_ckpt)
     with pytest.raises(UsageError, match="TP=1 only"):
-        ampere_recipe.parameters.validate(tp2_ctx)
+        plain_parameters.validate(nvfp4_tp2_ctx)
 
     # inspect_replacement handles INT4, NVFP4, minimal, and broken directories.
     for fmt, exp_dev, exp_exp in (

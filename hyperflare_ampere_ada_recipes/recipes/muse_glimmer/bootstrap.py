@@ -24,9 +24,11 @@ from ignition.components.capacity import (
 from ignition.components.completion import CompletionOutputs, VECTOR_TOKENS_FIELD
 from ignition.components.sampling import AdmissionBuffers, DeviceRequestState
 from ignition.components.state_transfer import StateCommands
+from ignition.errors import UsageError
 from ignition.preparation.bootstrap import BasePreparationConfig
 from ignition.preparation.capture import capture_forwards
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+from ignition.preparation.collectives import CollectivePreparation
 from ignition.preparation.compile_pool import worker_device_bytes_override
 from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
@@ -35,11 +37,17 @@ from ignition.preparation.host_memory import release_unused, tuning_growth_bytes
 from ignition.preparation.model import PreparedModel
 from ignition.preparation.persistent import persistent_empty, persistent_zeros
 from ignition.preparation.rebuild_manifest import declare_weights
+from ignition.preparation.rank_group import minimum_across_ranks
 from ignition.preparation.scratch import GraphBufferPool
 from ignition.preparation.tuning import RecordedPreparationSession, with_autotune_effort
 from ignition.progress import phase
 
 from hyperflare_ampere_ada_recipes.components.capabilities import require_ampere_or_ada
+from hyperflare_ampere_ada_recipes.components.collectives import (
+    create_all_gather_runtime,
+    create_all_reduce_runtime,
+    create_dma_all_reduce_runtime,
+)
 from hyperflare_ampere_ada_recipes.components.exl3 import (
     exl3_disposable_tensors,
     release_exl3_session_state,
@@ -57,6 +65,7 @@ from hyperflare_ampere_ada_recipes.components.paged_runtime import (
     PreparedResume,
     SingleGpuSession,
 )
+from hyperflare_ampere_ada_recipes.components.parallel import TensorParallelShard
 from hyperflare_ampere_ada_recipes.components.speculation import SpeculativeRngState
 from .config import ModelConfig, PAGE_TOKENS
 from .contract import prepare as prepare_contract
@@ -82,11 +91,12 @@ def _is_low_vram_discrete_gpu(device: torch.device) -> bool:
 
 @dataclass(frozen=True)
 class PreparationConfig(BasePreparationConfig):
-    """Preparation configuration for single-GPU Ampere/Ada Muse Glimmer graphs."""
+    """Preparation configuration for local one- or two-GPU Ampere/Ada Muse Glimmer graphs."""
 
     parameters: MuseGlimmerParameters = RECIPE.parameters
     devices: tuple[int, ...] = (0,)
     draft_snapshot: Path | None = None
+    hosts: tuple[str, ...] | None = None
 
     @property
     def kv_cache_dtype(self) -> str:
@@ -118,8 +128,16 @@ class PreparationConfig(BasePreparationConfig):
         if not isinstance(self.parameters, MuseGlimmerParameters):
             raise TypeError("Muse-Glimmer PreparationConfig requires MuseGlimmerParameters")
         resolve_kv_dtype(self.kv_cache_dtype)
-        if len(self.devices) != 1 or self.devices[0] < 0:
-            raise ValueError("Muse-Glimmer Ampere/Ada preparation requires one local GPU (TP=1)")
+        if self.hosts is not None:
+            raise UsageError("two-host TP2 is not supported by this recipe")
+        if len(self.devices) not in (1, 2) or any(
+            type(device) is not int or device < 0 for device in self.devices
+        ):
+            raise ValueError("Muse-Glimmer Ampere/Ada preparation requires one GPU or two TP2 devices")
+        if len(self.devices) == 2 and len(set(self.devices)) != 2:
+            raise ValueError("Muse-Glimmer local TP2 preparation requires two distinct devices")
+        if len(self.devices) == 2 and self.dflash:
+            raise UsageError("Muse-Glimmer TP2 does not support speculative decoding")
         request_capacity(self.max_active)
         if not PAGE_TOKENS <= self.context <= 1_048_576 or self.context % PAGE_TOKENS:
             raise ValueError("Muse-Glimmer context must be 128-aligned in [128, 1048576]")
@@ -141,18 +159,72 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("--mtp-only requires enabled DFlash2 speculation with positive draft depth")
 
 
+def _embedding_gather_max_rows(tokens: int) -> int:
+    """Cover every prefill row in the decoder's single embedding gather."""
+    return tokens
+
+
+def _create_tp2_collectives(
+    group,
+    device,
+    *,
+    tokens: int,
+    slots: int,
+    hidden_size: int,
+    local_vocab: int,
+    world_size: int,
+    ipc=None,
+):
+    """Create TP2 runtimes with capacities for every prefill and decode row."""
+    reduce_tokens = max(slots, tokens)
+    sample_rows = max(slots, tokens)
+    collective = create_all_reduce_runtime(
+        group,
+        device,
+        max_tokens=reduce_tokens,
+        hidden_size=hidden_size,
+        ipc=ipc,
+    )
+    prefill_collective = create_dma_all_reduce_runtime(
+        group,
+        device,
+        max_tokens=tokens,
+        hidden_size=hidden_size,
+        ipc=ipc,
+    )
+    vocabulary_collective = create_all_gather_runtime(
+        group,
+        device,
+        max_rows=sample_rows,
+        columns=local_vocab * world_size,
+        ipc=ipc,
+    )
+    embedding_collective = create_all_gather_runtime(
+        group,
+        device,
+        max_rows=_embedding_gather_max_rows(tokens),
+        columns=hidden_size,
+        ipc=ipc,
+    )
+    return collective, prefill_collective, vocabulary_collective, embedding_collective
+
+
 @torch.no_grad()
 @with_autotune_effort
-def prepare(
+def prepare_rank(
     snapshot: str | Path,
     config: PreparationConfig,
     *,
+    rank: int,
+    group=None,
     progress=None,
     core_storage=None,
 ) -> PreparedModel:
-    """Prepare and capture single-GPU SM80/SM86/SM89 Muse Glimmer serving graphs."""
+    """Prepare one local Muse Glimmer rank."""
     snapshot = Path(snapshot).resolve()
-    device = torch.device("cuda", config.devices[0])
+    world_size = len(config.devices)
+    shard = TensorParallelShard(rank, world_size)
+    device = torch.device("cuda", config.devices[rank])
     torch.cuda.set_device(device)
     require_ampere_or_ada(
         torch.cuda.get_device_capability(device),
@@ -202,6 +274,7 @@ def prepare(
                     progress=progress,
                     core_storage=core_storage,
                     host_embed=host_embed,
+                    shard=shard,
                 )
             del manifest
             if config.dflash:
@@ -216,7 +289,7 @@ def prepare(
                     )
             release_unused()
 
-            layout = continuation_layout(weights.config, kv_dtype=kv_dtype, dflash=config.dflash)
+            layout = continuation_layout(weights.config, kv_dtype=kv_dtype, dflash=config.dflash, shard=shard)
             snapshots = layout.snapshot_capacity(config.snapshot_budget_bytes)
             if snapshots < 1:
                 raise ValueError("snapshot budget must hold one complete Muse-Glimmer continuation")
@@ -226,24 +299,26 @@ def prepare(
             state_rows = slots + snapshots
             pages = (config.prefill_chunk_size + PAGE_TOKENS - 1) // PAGE_TOKENS + 2 * slots
             total_memory = torch.cuda.mem_get_info(device)[1]
+            if group is not None:
+                total_memory = minimum_across_ranks(total_memory, group)
             fused_projections = weights.config.weights_format == "int4"
 
+            identity_payload = dict(
+                config=weights.config.text,
+                quantization=weights.config.quantization,
+                weights_format=weights.config.weights_format,
+                headers=headers,
+                kv_dtype=kv_dtype_name,
+                host_embed=host_embed,
+                dflash=config.dflash,
+                draft_format=draft_format,
+                draft_headers=draft_headers,
+                contract="muse-glimmer.ampere-ada.text.v3" if config.dflash else "muse-glimmer.ampere-ada.text.v2",
+            )
+            if world_size > 1:
+                identity_payload["tensor_parallel"] = world_size
             identity = hashlib.sha256(
-                json.dumps(
-                    dict(
-                        config=weights.config.text,
-                        quantization=weights.config.quantization,
-                        weights_format=weights.config.weights_format,
-                        headers=headers,
-                        kv_dtype=kv_dtype_name,
-                        host_embed=host_embed,
-                        dflash=config.dflash,
-                        draft_format=draft_format,
-                        draft_headers=draft_headers,
-                        contract="muse-glimmer.ampere-ada.text.v3" if config.dflash else "muse-glimmer.ampere-ada.text.v2",
-                    ),
-                    sort_keys=True,
-                ).encode()
+                json.dumps(identity_payload, sort_keys=True).encode()
             ).hexdigest()
 
             with phase(progress, "Allocate model state"):
@@ -253,11 +328,12 @@ def prepare(
                     pages,
                     device,
                     storage=core_storage,
-                    maximum_pages=total_memory // page_bytes(weights.config, kv_dtype=kv_dtype),
+                    maximum_pages=total_memory // page_bytes(weights.config, kv_dtype=kv_dtype, shard=shard),
                     maximum_rows=total_memory // layout.row_bytes,
                     backed_slots=None if core_storage is None else min(state_rows + 1, 1 + 2 * slots),
                     kv_dtype=kv_dtype,
                     dflash=config.dflash,
+                    shard=shard,
                 )
                 vocabulary = weights.config.vocabulary
                 requests = DeviceRequestState.allocate(device, vocab_size=vocabulary, capacity=slots)
@@ -271,6 +347,24 @@ def prepare(
                     device=device,
                 )
 
+                coordinator = CollectivePreparation(group) if group is not None else None
+                collective = prefill_collective = vocabulary_collective = embedding_collective = None
+                if coordinator is not None and world_size > 1:
+                    local_vocab = weights.config.vocabulary_partition(shard)[2]
+                    ipc = None if core_storage is None else getattr(core_storage, "peer_storage", None)
+                    collective, prefill_collective, vocabulary_collective, embedding_collective = (
+                        _create_tp2_collectives(
+                            group,
+                            device,
+                            tokens=tokens,
+                            slots=slots,
+                            hidden_size=weights.config.hidden,
+                            local_vocab=local_vocab,
+                            world_size=world_size,
+                            ipc=ipc,
+                        )
+                    )
+
                 fa2_workspace = FlashInferFA2Workspace(device)
                 if need_recorded_session:
                     session = RecordedPreparationSession(
@@ -283,6 +377,7 @@ def prepare(
                         forward_namespace={},
                         workload_schema="muse-glimmer-sm8x-exl3-v1",
                         numerical_policy="default",
+                        coordinator=coordinator,
                         headroom_bytes=config.headroom_bytes,
                         benchmark_storage=core_storage,
                     )
@@ -303,6 +398,7 @@ def prepare(
                     fused=fused_projections,
                     include_window=True,
                     exl3=is_exl3,
+                    shard=shard,
                 )
                 decode_storage = Scratch.allocate(
                     weights.config,
@@ -314,6 +410,7 @@ def prepare(
                     fused=fused_projections,
                     include_window=False,
                     exl3=is_exl3,
+                    shard=shard,
                 )
 
                 prefill_context: PreparedContext | None = None
@@ -351,14 +448,16 @@ def prepare(
                         fused=fused_projections,
                         include_window=True,
                         exl3=is_exl3,
+                        shard=shard,
                     )
                     verify_kv_records = {}
                     for layer_idx in range(weights.config.layers):
                         geom = weights.config.attention(layer_idx)
+                        _, local_kv_heads = geom.local(shard)
                         if geom.window > 0:
                             verify_kv_records[layer_idx] = (
-                                spec_cursor.zeros((max_packed_tokens, geom.kv_heads, geom.key_dim), torch.bfloat16),
-                                spec_cursor.zeros((max_packed_tokens, geom.kv_heads, geom.value_dim), torch.bfloat16),
+                                spec_cursor.zeros((max_packed_tokens, local_kv_heads, geom.key_dim), torch.bfloat16),
+                                spec_cursor.zeros((max_packed_tokens, local_kv_heads, geom.value_dim), torch.bfloat16),
                             )
                     verify_context = PreparedContext(
                         draft_weights,
@@ -420,6 +519,8 @@ def prepare(
             first_global = next(i for i in range(weights.config.layers) if weights.config.attention(i).window < 0)
             swa_geom = weights.config.attention(first_swa)
             global_geom = weights.config.attention(first_global)
+            swa_heads, swa_kv_heads = swa_geom.local(shard)
+            global_heads, global_kv_heads = global_geom.local(shard)
             swa_prefill_k = prefill_storage.attention.window_key
             swa_prefill_v = prefill_storage.attention.window_value
             swa_decode_k = pool.window_pages(first_swa, "key")
@@ -435,8 +536,8 @@ def prepare(
                         private = private_buffers.cursor()
                         m = metadata[name] = Metadata.allocate(capacity, 1, blocks, device, buffers=private)
                         swa_attn = FlashInferFA2PagedAttention(
-                            num_qo_heads=swa_geom.heads,
-                            num_kv_heads=swa_geom.kv_heads,
+                            num_qo_heads=swa_heads,
+                            num_kv_heads=swa_kv_heads,
                             head_dim_qk=swa_geom.key_dim,
                             head_dim_vo=swa_geom.value_dim,
                             page_size=PAGE_TOKENS,
@@ -452,8 +553,8 @@ def prepare(
                             window_left=swa_geom.window - 1,
                         )
                         global_attn = FlashInferFA2PagedAttention(
-                            num_qo_heads=global_geom.heads,
-                            num_kv_heads=global_geom.kv_heads,
+                            num_qo_heads=global_heads,
+                            num_kv_heads=global_kv_heads,
                             head_dim_qk=global_geom.key_dim,
                             head_dim_vo=global_geom.value_dim,
                             page_size=PAGE_TOKENS,
@@ -497,6 +598,12 @@ def prepare(
                             global_attention=global_attn,
                             session=session,
                             name_prefix=f"{name}.",
+                            shard=shard,
+                            runtime=collective,
+                            coordinator=coordinator,
+                            prefill_runtime=prefill_collective,
+                            vocabulary_runtime=vocabulary_collective,
+                            embedding_runtime=embedding_collective,
                             target_layers=(
                                 draft_weights.config.target_layer_ids
                                 if (enabled and draft_weights is not None)
@@ -518,8 +625,8 @@ def prepare(
                             private = private_buffers.cursor()
                             m = metadata[name] = Metadata.allocate(capacity, capacity, blocks, device, buffers=private)
                             swa_attn = FlashInferFA2PagedAttention(
-                                num_qo_heads=swa_geom.heads,
-                                num_kv_heads=swa_geom.kv_heads,
+                                num_qo_heads=swa_heads,
+                                num_kv_heads=swa_kv_heads,
                                 head_dim_qk=swa_geom.key_dim,
                                 head_dim_vo=swa_geom.value_dim,
                                 page_size=PAGE_TOKENS,
@@ -535,8 +642,8 @@ def prepare(
                                 window_left=swa_geom.window - 1,
                             )
                             global_attn = FlashInferFA2PagedAttention(
-                                num_qo_heads=global_geom.heads,
-                                num_kv_heads=global_geom.kv_heads,
+                                num_qo_heads=global_heads,
+                                num_kv_heads=global_kv_heads,
                                 head_dim_qk=global_geom.key_dim,
                                 head_dim_vo=global_geom.value_dim,
                                 page_size=PAGE_TOKENS,
@@ -564,6 +671,12 @@ def prepare(
                                 global_attention=global_attn,
                                 session=session,
                                 name_prefix=f"{name}.",
+                                shard=shard,
+                                runtime=collective,
+                                coordinator=coordinator,
+                                prefill_runtime=prefill_collective,
+                                vocabulary_runtime=vocabulary_collective,
+                                embedding_runtime=embedding_collective,
                             )
                             batch_op = PreparedBatch(inputs, requests, m, mode="decode", pool=pool)
                             forwards[name] = PreparedGeneration(
@@ -596,8 +709,8 @@ def prepare(
                         )
                         pages_per_row = int(swa_verify_k.shape[0]) // b_cap
                         swa_attn = FlashInferFA2PagedAttention(
-                            num_qo_heads=swa_geom.heads,
-                            num_kv_heads=swa_geom.kv_heads,
+                            num_qo_heads=swa_heads,
+                            num_kv_heads=swa_kv_heads,
                             head_dim_qk=swa_geom.key_dim,
                             head_dim_vo=swa_geom.value_dim,
                             page_size=PAGE_TOKENS,
@@ -613,8 +726,8 @@ def prepare(
                             window_left=swa_geom.window - 1,
                         )
                         global_attn = FlashInferFA2PagedAttention(
-                            num_qo_heads=global_geom.heads,
-                            num_kv_heads=global_geom.kv_heads,
+                            num_qo_heads=global_heads,
+                            num_kv_heads=global_kv_heads,
                             head_dim_qk=global_geom.key_dim,
                             head_dim_vo=global_geom.value_dim,
                             page_size=PAGE_TOKENS,
@@ -643,6 +756,12 @@ def prepare(
                             verify_kv_records=verify_kv_records,
                             session=session,
                             name_prefix=f"{name}.",
+                            shard=shard,
+                            runtime=collective,
+                            coordinator=coordinator,
+                            prefill_runtime=prefill_collective,
+                            vocabulary_runtime=vocabulary_collective,
+                            embedding_runtime=embedding_collective,
                             target_layers=draft_weights.config.target_layer_ids,
                         )
                         round_cursor = spec_round_base_cursor.fork()
@@ -698,6 +817,9 @@ def prepare(
                         resume_padded = (
                             None if decode_storage.logits_padded is None else decode_storage.logits_padded[:capacity]
                         )
+                        resume_local = (
+                            None if decode_storage.logits_local is None else decode_storage.logits_local[:capacity]
+                        )
                         head_proj = SoftcappedHeadProjection(
                             weights.head,
                             resume_logits,
@@ -705,6 +827,10 @@ def prepare(
                             softcap=float(c["final_logit_softcapping"]),
                             hidden_buffer=resume_hidden,
                             padded_buffer=resume_padded,
+                            local_buffer=resume_local,
+                            shard=shard,
+                            runtime=vocabulary_collective,
+                            coordinator=coordinator,
                             locks=shared_locks,
                             session=session,
                             name=f"{resume_name}.lm_head",
@@ -785,6 +911,8 @@ def prepare(
                     device=device,
                     stream=stream,
                     pool=graph_pool,
+                    collective=collective,
+                    coordinator=coordinator,
                     compile_decoder=False,
                     progress=progress,
                     cache_root=config.kernel_cache,
@@ -834,12 +962,12 @@ def prepare(
                 )
 
             free, total = torch.cuda.mem_get_info(device)
-            p_bytes = page_bytes(weights.config, kv_dtype=kv_dtype)
+            p_bytes = page_bytes(weights.config, kv_dtype=kv_dtype, shard=shard)
             draft_bytes = 0 if draft_weights is None else draft_weights.allocated_bytes
             memory = dict(
-                rank=0,
-                world_size=1,
-                device=config.devices[0],
+                rank=rank,
+                world_size=world_size,
+                device=config.devices[rank],
                 weights_bytes=weights.allocated_bytes + draft_bytes,
                 draft_weights_bytes=draft_bytes,
                 mapped_host_bytes=weights.mapped_host_bytes,
@@ -904,7 +1032,7 @@ def prepare(
             )
             return PreparedModel(
                 rebuild_weights=declare_weights(weight_roots, components=weight_components),
-                device=config.devices[0],
+                device=config.devices[rank],
                 graphs=graphs,
                 buffers=buffers,
                 signatures=signatures,
@@ -923,6 +1051,11 @@ def prepare(
                         inputs,
                         admission,
                         commands,
+                        collective,
+                        prefill_collective,
+                        vocabulary_collective,
+                        embedding_collective,
+                        coordinator,
                         fa2_workspace,
                         tuple(fa2_ops),
                         shared_locks,
@@ -954,3 +1087,21 @@ def prepare(
             release_exl3_session_state(session)
             session.close()
         raise
+
+
+def prepare(
+    snapshot: str | Path,
+    config: PreparationConfig,
+    *,
+    progress=None,
+    core_storage=None,
+) -> PreparedModel:
+    """Prepare the single rank used by the TP1 command path."""
+    return prepare_rank(
+        snapshot,
+        config,
+        rank=0,
+        group=None,
+        progress=progress,
+        core_storage=core_storage,
+    )

@@ -11,6 +11,7 @@ import torch
 
 from ignition.preparation.persistent import persistent_copy
 
+from hyperflare_ampere_ada_recipes.components.collectives import PreparedAllGather, PreparedAllReduce
 from hyperflare_ampere_ada_recipes.components.exl3 import (
     EXL3TrellisWeight,
     PairedTrellisProjection,
@@ -49,6 +50,9 @@ class Scratch:
     hidden: torch.Tensor
     logits: torch.Tensor
     logits_padded: torch.Tensor | None = None
+    embedding_local: torch.Tensor | None = None
+    mlp_partial: torch.Tensor | None = None
+    logits_local: torch.Tensor | None = None
 
     @classmethod
     def allocate(
@@ -65,6 +69,7 @@ class Scratch:
         fused: bool = True,
         include_window: bool = True,
         exl3: bool = False,
+        shard=None,
     ) -> Scratch:
         from ignition.preparation.scratch import GraphBufferPool
 
@@ -74,6 +79,16 @@ class Scratch:
         def zeros(shape, dtype=torch.bfloat16):
             return buffers.zeros(shape, dtype)
 
+        world_size = 1 if shard is None else shard.world_size
+        local_hidden = config.hidden if world_size == 1 else config.hidden // world_size
+        local_intermediate = config.intermediate if world_size == 1 else config.intermediate // world_size
+        if world_size == 1:
+            local_vocab = config.vocabulary
+            padded_vocab = ((config.vocabulary + 127) // 128) * 128
+        else:
+            _, _, local_vocab = config.vocabulary_partition(shard)
+            padded_vocab = local_vocab * world_size
+        embedding_local = zeros((tokens, local_hidden)) if world_size > 1 else None
         embedding = zeros((tokens, config.hidden))
         normed = zeros((tokens, config.hidden))
         root_buffers = buffers
@@ -88,28 +103,42 @@ class Scratch:
             buffers=attention_cursor,
             fused=fused,
             include_window=include_window,
+            shard=shard,
         )
         feedforward_cursor = buffers.fork()
         if fused:
-            mlp_gate_up = feedforward_cursor.zeros((tokens, 2 * config.intermediate), torch.bfloat16)
+            mlp_gate_up = feedforward_cursor.zeros((tokens, 2 * local_intermediate), torch.bfloat16)
             mlp_gate = None
             mlp_up = None
         else:
             mlp_gate_up = None
-            mlp_gate = feedforward_cursor.zeros((tokens, config.intermediate), torch.bfloat16)
-            mlp_up = feedforward_cursor.zeros((tokens, config.intermediate), torch.bfloat16)
-        mlp_act = feedforward_cursor.zeros((tokens, config.intermediate), torch.bfloat16)
+            mlp_gate = feedforward_cursor.zeros((tokens, local_intermediate), torch.bfloat16)
+            mlp_up = feedforward_cursor.zeros((tokens, local_intermediate), torch.bfloat16)
+        mlp_act = feedforward_cursor.zeros((tokens, local_intermediate), torch.bfloat16)
         mlp_output = feedforward_cursor.zeros((tokens, config.hidden), torch.bfloat16)
+        mlp_partial = (
+            feedforward_cursor.zeros((tokens, config.hidden), torch.bfloat16)
+            if world_size > 1
+            else None
+        )
         root_buffers.join(attention_cursor, feedforward_cursor)
 
         hidden = root_buffers.zeros((samples, config.hidden), torch.bfloat16)
         logits = root_buffers.zeros((samples, config.vocabulary), torch.bfloat16)
-        padded_vocab = ((config.vocabulary + 127) // 128) * 128
-        logits_padded = (
-            root_buffers.zeros((samples, padded_vocab), torch.bfloat16)
-            if (exl3 and padded_vocab != config.vocabulary)
-            else None
-        )
+        if world_size == 1:
+            logits_padded = (
+                root_buffers.zeros((samples, padded_vocab), torch.bfloat16)
+                if (exl3 and padded_vocab != config.vocabulary)
+                else None
+            )
+            logits_local = None
+        else:
+            logits_padded = (
+                root_buffers.zeros((samples, padded_vocab), torch.bfloat16) if exl3 else None
+            )
+            logits_local = (
+                root_buffers.zeros((samples, local_vocab), torch.bfloat16) if exl3 else None
+            )
 
         return cls(
             embedding=embedding,
@@ -123,6 +152,9 @@ class Scratch:
             hidden=hidden,
             logits=logits,
             logits_padded=logits_padded,
+            embedding_local=embedding_local,
+            mlp_partial=mlp_partial,
+            logits_local=logits_local,
         )
 
     def rows(self, tokens: int, samples: int) -> Scratch:
@@ -138,6 +170,9 @@ class Scratch:
             hidden=self.hidden[:samples],
             logits=self.logits[:samples],
             logits_padded=None if self.logits_padded is None else self.logits_padded[:samples],
+            embedding_local=None if self.embedding_local is None else self.embedding_local[:tokens],
+            mlp_partial=None if self.mlp_partial is None else self.mlp_partial[:tokens],
+            logits_local=None if self.logits_local is None else self.logits_local[:samples],
         )
 
 
@@ -152,9 +187,35 @@ class PreparedFeedForward(torch.nn.Module):
         locks: torch.Tensor | None = None,
         session=None,
         name_prefix: str = "",
+        shard=None,
+        runtime=None,
+        coordinator=None,
+        prefill_runtime=None,
+        mode: str = "decode",
     ) -> None:
         super().__init__()
         self.scratch = scratch
+        self.shard = shard
+        self.down_target = scratch.mlp_output
+        self.reduction = None
+        world_size = 1 if shard is None else shard.world_size
+        if world_size > 1:
+            if scratch.mlp_partial is None:
+                raise ValueError("TP2 feedforward requires partial down-projection storage")
+            self.down_target = scratch.mlp_partial
+            reduction_runtime = (
+                prefill_runtime if mode == "prefill" and prefill_runtime is not None else runtime
+            )
+            if reduction_runtime is None:
+                raise ValueError("TP2 feedforward requires a local all-reduce runtime")
+            self.reduction = PreparedAllReduce(
+                self.down_target,
+                scratch.mlp_output,
+                runtime=reduction_runtime,
+                session=session,
+                coordinator=coordinator,
+                name=f"{name_prefix}mlp.down_reduce",
+            ).functional(session=session)
         device = scratch.embedding.device
         warmup_tokens = int(scratch.embedding.shape[0])
         if isinstance(
@@ -220,7 +281,7 @@ class PreparedFeedForward(torch.nn.Module):
         self.down_proj = resolve_linear(
             weights.mlp_down,
             source=scratch.mlp_act,
-            output=scratch.mlp_output,
+            output=self.down_target,
             device=device,
             locks=locks,
             warmup_tokens=warmup_tokens,
@@ -246,7 +307,9 @@ class PreparedFeedForward(torch.nn.Module):
             gate = self.gate_proj(flat, output=self.scratch.mlp_gate[:tokens])
             up = self.up_proj(flat, output=self.scratch.mlp_up[:tokens])
         act = fused_silu_mul(gate, up, self.scratch.mlp_act[:tokens])
-        out = self.down_proj(act, output=self.scratch.mlp_output[:tokens])
+        out = self.down_proj(act, output=self.down_target[:tokens])
+        if self.reduction is not None:
+            out = self.reduction(self.down_target[:tokens], output=self.scratch.mlp_output[:tokens])
         return out.view_as(hidden_states)
 
 
@@ -265,10 +328,45 @@ class SoftcappedHeadProjection:
         locks: torch.Tensor | None = None,
         session=None,
         name: str = "lm_head",
+        local_buffer: torch.Tensor | None = None,
+        shard=None,
+        runtime=None,
+        coordinator=None,
     ) -> None:
         self.output_buffer = output_buffer
         self.output_multiplier = float(output_multiplier)
         self.softcap = float(softcap)
+        self.padded_buffer = padded_buffer
+        self.gather = None
+        world_size = 1 if shard is None else shard.world_size
+        if world_size > 1:
+            if local_buffer is None or padded_buffer is None:
+                raise ValueError(f"{name}: TP2 SoftcappedHeadProjection requires local and gathered buffers")
+            if isinstance(head, EXL3TrellisWeight):
+                if hidden_buffer is None:
+                    raise ValueError(f"{name}: EXL3 SoftcappedHeadProjection requires hidden_buffer")
+                self.head = resolve_linear(
+                    head,
+                    source=hidden_buffer,
+                    output=local_buffer,
+                    device=output_buffer.device,
+                    locks=locks,
+                    warmup_tokens=int(hidden_buffer.shape[0]),
+                    session=session,
+                    name=name,
+                )
+            else:
+                self.head = head
+            self.raw_target = local_buffer
+            self.gather = PreparedAllGather(
+                local_buffer,
+                padded_buffer,
+                runtime=runtime,
+                session=session,
+                coordinator=coordinator,
+                name=f"{name}.vocabulary_gather",
+            ).functional(session=session)
+            return
         if isinstance(head, EXL3TrellisWeight):
             if hidden_buffer is None:
                 raise ValueError(f"{name}: EXL3 SoftcappedHeadProjection requires hidden_buffer")
@@ -302,6 +400,8 @@ class SoftcappedHeadProjection:
     def __call__(self, hidden: torch.Tensor) -> torch.Tensor:
         rows = hidden.shape[0]
         raw = self.head(hidden.contiguous(), output=self.raw_target[:rows])
+        if self.gather is not None:
+            raw = self.gather(self.raw_target[:rows], output=self.padded_buffer[:rows])
         return fused_softcap_slice(
             raw,
             self.output_buffer[:rows],
@@ -331,6 +431,12 @@ class PreparedDecoder:
         name_prefix: str = "",
         target_layers: tuple[int, ...] = (),
         dflash_context=None,
+        shard=None,
+        runtime=None,
+        coordinator=None,
+        prefill_runtime=None,
+        vocabulary_runtime=None,
+        embedding_runtime=None,
     ) -> None:
         self.weights = weights
         self.scratch = scratch
@@ -340,6 +446,20 @@ class PreparedDecoder:
         self.target_layers = tuple(int(i) for i in target_layers)
         self._tap_slot_by_layer = {layer_idx: slot for slot, layer_idx in enumerate(self.target_layers)}
         self.dflash_context = dflash_context
+        self.shard = shard
+        self.embedding_gather = None
+        world_size = 1 if shard is None else shard.world_size
+        if world_size > 1:
+            if scratch.embedding_local is None or embedding_runtime is None:
+                raise ValueError("TP2 decoder requires local embedding storage and a gather runtime")
+            self.embedding_gather = PreparedAllGather(
+                scratch.embedding_local,
+                scratch.embedding,
+                runtime=embedding_runtime,
+                session=session,
+                coordinator=coordinator,
+                name=f"{name_prefix}embedding_gather",
+            ).functional(session=session)
         c = weights.config.text
         device = scratch.embedding.device
         self.rms_norm_eps = float(c["rms_norm_eps"])
@@ -364,6 +484,10 @@ class PreparedDecoder:
                 verify_kv_record=None if verify_kv_records is None else verify_kv_records.get(index),
                 session=session,
                 name_prefix=name_prefix,
+                shard=shard,
+                runtime=runtime,
+                coordinator=coordinator,
+                prefill_runtime=prefill_runtime,
             )
             feedforward = PreparedFeedForward(
                 layer_weights,
@@ -371,6 +495,11 @@ class PreparedDecoder:
                 locks=locks,
                 session=session,
                 name_prefix=f"{name_prefix}layer{index}.",
+                shard=shard,
+                runtime=runtime,
+                coordinator=coordinator,
+                prefill_runtime=prefill_runtime,
+                mode=mode,
             )
             self.attentions.append(attention)
             self.feedforwards.append(feedforward)
@@ -416,6 +545,10 @@ class PreparedDecoder:
             softcap=float(c["final_logit_softcapping"]),
             hidden_buffer=scratch.hidden,
             padded_buffer=scratch.logits_padded,
+            local_buffer=scratch.logits_local,
+            shard=shard,
+            runtime=vocabulary_runtime,
+            coordinator=coordinator,
             locks=locks,
             session=session,
             name=f"{name_prefix}lm_head",
@@ -485,9 +618,14 @@ class PreparedDecoder:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         tokens = m.token_ids.shape[0]
         safe_ids = m.token_ids.clamp(0, self.weights.embedding.shape[0] - 1)
-        gathered = self.weights.embedding.index_select(0, safe_ids)
-        active = self.token_arange[:tokens] < m.live_counts[0]
         residual = self.scratch.embedding[:tokens]
+        if self.embedding_gather is not None:
+            local = self.scratch.embedding_local[:tokens]
+            local.copy_(self.weights.embedding.index_select(0, safe_ids))
+            gathered = self.embedding_gather(local, output=residual)
+        else:
+            gathered = self.weights.embedding.index_select(0, safe_ids)
+        active = self.token_arange[:tokens] < m.live_counts[0]
         normed = self.scratch.normed[:tokens]
         residual.copy_(torch.where(active[:, None], gathered, gathered.new_zeros(())))
         rmsnorm(residual, None, self.rms_norm_eps, residual, centered=False)

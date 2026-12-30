@@ -5,8 +5,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 import json
+import math
 from pathlib import Path
 import struct
 from types import MappingProxyType
@@ -56,20 +57,25 @@ _EXL3_260_STORED_BYTES = 12_765_421_120
 _EXL3_260_DEVICE_BYTES = 8_625_330_564
 _EXL3_260_MAPPED_HOST_BYTES = _EMBEDDING_BF16_BYTES
 
-# BF16 base rank costs:
-# - Plain: 13 global KV layers x 128 tokens x 2 KV heads x 128 dim x 2 planes x 2 B = 1,703,936 B;
-#   39 circular SWA-2048 layers + 13 partial pages + last_hidden + consumed_tokens aligned to 1 MiB = 80 MiB.
-# - DFlash2: adds 5 circular FP8 draft SWA-2048 layers (20 MiB) -> 100 MiB BF16 row / 60 MiB FP8 row.
-# FP8 KV (default) maps these via _glimmer_fp8_rank_costs.
+# BF16 base rank costs. World 2 gives each rank one of the two KV heads;
+# the corresponding FP8 figures are 30 MiB rows/425,984 B pages with speculation
+# and 20 MiB rows/425,984 B pages without it. These are KV geometry, not
+# weight-format dependent costs.
 _BF16_RANKS = MappingProxyType({
     1: RankCosts(80 << 20, 1_703_936, 2 << 30),
+    2: RankCosts(40 << 20, 851_968, 5 << 30),
 })
 _DFLASH_BF16_RANKS = MappingProxyType({
     1: RankCosts(100 << 20, 1_703_936, 2 << 30),
+    2: RankCosts(50 << 20, 851_968, 5 << 30),
 })
+_SINGLE_BF16_RANKS = MappingProxyType({1: _BF16_RANKS[1]})
+_SINGLE_DFLASH_BF16_RANKS = MappingProxyType({1: _DFLASH_BF16_RANKS[1]})
 _BF16_TO_FP8_COSTS = {
     (80 << 20, 1_703_936): (40 << 20, 851_968),
     (100 << 20, 1_703_936): (60 << 20, 851_968),
+    (40 << 20, 851_968): (20 << 20, 425_984),
+    (50 << 20, 851_968): (30 << 20, 425_984),
 }
 
 # Advertise every SM80/SM86/SM89 capability supported by the active Ignition build.
@@ -97,6 +103,84 @@ def _glimmer_fp8_rank_costs(costs: Any, context: ParameterContext) -> tuple[int,
 
 def _is_text_tensor_name(name: str) -> bool:
     return name.startswith(PREFIX + ".") or name.startswith("lm_head.")
+
+
+# Supported dense EXL3 bitrates, kept local to preserve offline imports.
+_EXL3_DENSE_BITS = (1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6)
+# Worst-case dense rate used when lm_head metadata is absent or invalid.
+_EXL3_MAX_DENSE_BITS = 6
+
+
+@dataclass(frozen=True)
+class EXL3Checkpoint(Checkpoint):
+    """Checkpoint declaration carrying the head bitrate needed by TP2 planning."""
+
+    head_bits: int | float = 5
+
+
+def _is_exl3_checkpoint(checkpoint: Checkpoint | None) -> bool:
+    """True for inspected EXL3 checkpoints and for declared checkpoints named EXL3."""
+    if checkpoint is None:
+        return False
+    if isinstance(checkpoint, EXL3Checkpoint):
+        return True
+    return "exl3" in checkpoint.alias.lower() or "exl3" in checkpoint.repository.lower()
+
+
+def _exl3_checkpoint_with_head_bits(checkpoint: Checkpoint, head_bits: int | float) -> EXL3Checkpoint:
+    values = {field.name: getattr(checkpoint, field.name) for field in fields(Checkpoint)}
+    return EXL3Checkpoint(**values, head_bits=head_bits)
+
+
+def _exl3_checkpoint_head_bits(metadata: Path) -> int | float:
+    """Return a supported dense head bitrate or the worst-case fallback."""
+    quant_path = metadata / "quantization_config.json"
+    if quant_path.is_file():
+        quant_raw = json.loads(quant_path.read_text(encoding="utf-8"))
+        tensor_storage = quant_raw.get("tensor_storage")
+        if isinstance(tensor_storage, dict):
+            head = tensor_storage.get("lm_head")
+            if isinstance(head, dict):
+                bits = head.get("bits_per_weight")
+                if isinstance(bits, (int, float)) and not isinstance(bits, bool):
+                    value = float(bits)
+                    if math.isfinite(value) and value in _EXL3_DENSE_BITS:
+                        return bits
+    return _EXL3_MAX_DENSE_BITS
+
+
+def _exl3_tp2_replicated_weight_bytes(head_bits: int | float | None = None) -> int:
+    """Derive the per-rank TP2 allowance beyond Ignition's even weight split.
+
+    The checkpoint head is padded to 128 rows. Each TP2 rank instead owns a
+    128-aligned padded partition, so its trellis and output scales include a
+    tail beyond the planner's even share. Norms and one scale axis per dense
+    projection replicate, as do the MUL1 sentinels and input scales.
+    """
+    bits = float(_EXL3_MAX_DENSE_BITS if head_bits is None else head_bits)
+    hidden = 6656
+    layers = 52
+    vocabulary = 202048
+    checkpoint_head_rows = -(-vocabulary // 128) * 128
+    local_head_rows = -(-vocabulary // (2 * 128)) * 128
+    tail_rows = local_head_rows - checkpoint_head_rows // 2
+
+    replicated_norms = (4 * layers + 1) * hidden
+    replicated_scales = layers * 8 * hidden
+    mul1_sentinels = (8 * layers + 1) * 2
+    padded_head_trellis = round(tail_rows * hidden * bits / 8)
+    padded_head_scales = tail_rows * 2
+    replicated_suh = hidden
+    return sum(
+        (
+            replicated_norms,
+            replicated_scales,
+            mul1_sentinels,
+            padded_head_trellis,
+            padded_head_scales,
+            replicated_suh,
+        )
+    )
 
 
 def _inspect_exl3_byte_sizes(metadata: Path, cfg: ModelConfig) -> tuple[int, int, int]:
@@ -248,11 +332,29 @@ class MuseGlimmerParameters(RecipeParameters):
 
     def validate(self, context: ParameterContext) -> None:
         super().validate(context)
-        if context.world_size is not None and context.world_size > 1:
+        world_size = context.world_size
+        if _is_exl3_checkpoint(context.checkpoint):
+            if world_size is not None and world_size not in (1, 2):
+                raise UsageError(
+                    "Muse-Glimmer EXL3 checkpoints support TP=1 or TP=2 (world_size=1 or 2)"
+                )
+            parameters = context.root if context.root is not None else context.defaults
+            if world_size == 2 and parameters is not None and parameters.speculation is not None:
+                raise UsageError(
+                    "Muse-Glimmer EXL3 checkpoints do not support speculative decoding at TP=2; use --no-mtp"
+                )
+        elif world_size is not None and world_size > 1:
             raise UsageError(
                 "Muse Glimmer on Ampere/Ada supports TP=1 only; "
-                f"got --tensor-parallel {context.world_size}"
+                f"got --tensor-parallel {world_size}"
             )
+
+    def adjust_weights_bytes(self, weights_bytes: int, context: ParameterContext) -> int:
+        weights_bytes = super().adjust_weights_bytes(weights_bytes, context)
+        if context.world_size == 2 and _is_exl3_checkpoint(context.checkpoint):
+            head_bits = getattr(context.checkpoint, "head_bits", None)
+            return weights_bytes + _exl3_tp2_replicated_weight_bytes(head_bits)
+        return weights_bytes
 
     def adjust_headroom_bytes(self, headroom_bytes: int, context: ParameterContext) -> int:
         if (
@@ -333,8 +435,8 @@ def inspect_replacement(metadata, replacement: Checkpoint) -> Checkpoint | None:
             mapped_host_bytes=0,
             draft_bytes=draft_bytes,
             expansion_bytes=_INT4_EMBEDDING_EXPANSION,
-            ranks=_DFLASH_BF16_RANKS,
-            plain_ranks=_BF16_RANKS,
+            ranks=_SINGLE_DFLASH_BF16_RANKS,
+            plain_ranks=_SINGLE_BF16_RANKS,
         )
     if cfg.weights_format == "exl3":
         stored_bytes, device_bytes, mapped_host_bytes = _inspect_exl3_byte_sizes(metadata_dir, cfg)
@@ -344,7 +446,7 @@ def inspect_replacement(metadata, replacement: Checkpoint) -> Checkpoint | None:
             if type(max_pos) is int and max_pos >= PAGE_TOKENS
             else 1_048_576
         )
-        return replace(
+        inspected = replace(
             replacement,
             stored_bytes=stored_bytes,
             device_bytes=device_bytes + draft_bytes,
@@ -356,6 +458,9 @@ def inspect_replacement(metadata, replacement: Checkpoint) -> Checkpoint | None:
             plain_ranks=_BF16_RANKS,
             served_model_name=_replacement_served_name(metadata_dir, replacement),
         )
+        return _exl3_checkpoint_with_head_bits(
+            inspected, _exl3_checkpoint_head_bits(metadata_dir)
+        )
     return replace(
         replacement,
         stored_bytes=_NVFP4_STORED_BYTES,
@@ -363,8 +468,8 @@ def inspect_replacement(metadata, replacement: Checkpoint) -> Checkpoint | None:
         mapped_host_bytes=0,
         draft_bytes=draft_bytes,
         expansion_bytes=_NVFP4_EMBEDDING_EXPANSION,
-        ranks=_DFLASH_BF16_RANKS,
-        plain_ranks=_BF16_RANKS,
+        ranks=_SINGLE_DFLASH_BF16_RANKS,
+        plain_ranks=_SINGLE_BF16_RANKS,
     )
 
 
@@ -397,13 +502,23 @@ def prepare(
     core_storage=None,
     ranks=None,
 ):
-    from .bootstrap import PreparationConfig, prepare as prepare_single
+    from ignition.preparation.rank_group import prepare_group
+    from .bootstrap import PreparationConfig, prepare_rank
 
-    if plan.world_size != 1 or ranks is not None:
-        raise ValueError("Muse Glimmer on Ampere/Ada requires single-GPU TP=1 preparation")
+    if plan.world_size not in (1, 2):
+        raise ValueError("Muse Glimmer supports TP=1 or TP=2")
+    if ranks is not None:
+        raise UsageError("two-host TP2 is not supported by this recipe")
+    if plan.world_size == 2 and plan.speculation is not None:
+        raise UsageError("Muse-Glimmer EXL3 checkpoints do not support speculative decoding at TP=2; use --no-mtp")
     draft_snapshot = _resolve_draft_snapshot(Path(snapshot), plan)
     config = PreparationConfig(
-        devices=(0,),
+        devices=(
+            tuple(gpu.index for gpu in plan.gpus)
+            if ranks is None and hasattr(plan, "gpus")
+            else tuple(range(plan.world_size))
+        ),
+        hosts=None,
         draft_snapshot=draft_snapshot,
         **common_preparation_kwargs(
             plan,
@@ -412,7 +527,24 @@ def prepare(
             retain_graphs=retain_graphs,
         ),
     )
-    return prepare_single(snapshot, config, progress=progress, core_storage=core_storage)
+    if plan.world_size == 1:
+        return prepare_rank(
+            snapshot,
+            config,
+            rank=0,
+            group=None,
+            progress=progress,
+            core_storage=core_storage,
+        )
+    return prepare_group(
+        snapshot,
+        config,
+        prepare_rank,
+        progress=progress,
+        core_storage=core_storage,
+        ranks=ranks,
+        checkpoint=plan.checkpoint,
+    )
 
 
 def usage(prepared):
@@ -440,6 +572,8 @@ RECIPE = Recipe(
             draft_bytes=DEFAULT_DRAFT_BYTES,
             device_bytes=_INT4_TEXT_BYTES + DEFAULT_DRAFT_BYTES,
             expansion_bytes=_INT4_EMBEDDING_EXPANSION,
+            ranks=_SINGLE_DFLASH_BF16_RANKS,
+            plain_ranks=_SINGLE_BF16_RANKS,
             served_model_name="Muse-Glimmer-1.5-30B-INT4",
         ),
         Checkpoint(
@@ -451,9 +585,11 @@ RECIPE = Recipe(
             draft_bytes=DEFAULT_DRAFT_BYTES,
             device_bytes=_NVFP4_TEXT_BYTES + DEFAULT_DRAFT_BYTES,
             expansion_bytes=_NVFP4_EMBEDDING_EXPANSION,
+            ranks=_SINGLE_DFLASH_BF16_RANKS,
+            plain_ranks=_SINGLE_BF16_RANKS,
             served_model_name="Muse-Glimmer-1.5-30B-NVFP4",
         ),
-        Checkpoint(
+        EXL3Checkpoint(
             alias="muse-glimmer-1.5-30b-exl3",
             repository=_EXL3_260_REPO,
             revision=_EXL3_260_REVISION,
@@ -463,7 +599,10 @@ RECIPE = Recipe(
             device_bytes=_EXL3_260_DEVICE_BYTES + DEFAULT_DRAFT_BYTES,
             mapped_host_bytes=_EXL3_260_MAPPED_HOST_BYTES,
             expansion_bytes=0,
+            ranks=_DFLASH_BF16_RANKS,
+            plain_ranks=_BF16_RANKS,
             served_model_name=_EXL3_260_SERVED_NAME,
+            head_bits=5,
         ),
     ),
     context=1_048_576,
@@ -486,3 +625,13 @@ RECIPE = Recipe(
     ranks=_DFLASH_BF16_RANKS,
     plain_ranks=_BF16_RANKS,
 )
+
+
+def checkpoint_tensor_parallel(checkpoint: Checkpoint) -> tuple[int, ...]:
+    """Return the TP sizes declared for one checkpoint."""
+    return RECIPE.checkpoint_tensor_parallel(checkpoint)
+
+
+def costs(world_size: int, speculation, checkpoint: Checkpoint | None):
+    """Return one rank's declared costs for a checkpoint."""
+    return RECIPE.costs(world_size, speculation, checkpoint)
