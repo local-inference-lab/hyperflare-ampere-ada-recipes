@@ -13,6 +13,11 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 
+from hyperflare_ampere_ada_recipes.components.exl3_metadata import (
+    sidecar_describes_modules,
+    validate_exl3_modules,
+)
+
 INT4_ASSISTANT_REPOSITORY = "meta-models/Muse-Glimmer-1.5-30B-INT4-assistant"
 INT4_ASSISTANT_REVISION = "1966a87abdb368b106ae19d1382667ecf6d0b928"
 INT4_ASSISTANT_BYTES = 1_750_399_488
@@ -151,6 +156,39 @@ class DraftConfig:
             codebook = qcfg.get("codebook")
             if codebook is not None and str(codebook).strip().lower() != "mul1":
                 raise ValueError(f"Muse-Glimmer DFlash2 EXL3 requires MUL1 codebook, got {codebook!r}")
+            # A null or empty tensor_storage in config.json does not shadow a
+            # complete sidecar; a byte-only mapping is not validated.
+            tensor_storage = qcfg.get("tensor_storage")
+            if not isinstance(tensor_storage, dict) or not tensor_storage:
+                tensor_storage = (
+                    sidecar_quant.get("tensor_storage") if isinstance(sidecar_quant, dict) else None
+                )
+            if (
+                isinstance(tensor_storage, dict)
+                and tensor_storage
+                and sidecar_describes_modules(tensor_storage)
+            ):
+                found = set(
+                    validate_exl3_modules(
+                        tensor_storage, default_codebook=qcfg.get("codebook")
+                    )
+                )
+                layers = int(raw["num_hidden_layers"])
+                expected = {"fc"} | {
+                    f"layers.{layer}.{group}.{projection}_proj"
+                    for layer in range(layers)
+                    for group, projection in (
+                        ("self_attn", "q"), ("self_attn", "k"), ("self_attn", "v"),
+                        ("self_attn", "o"), ("mlp", "gate"), ("mlp", "up"), ("mlp", "down"),
+                    )
+                }
+                if found != expected:
+                    missing = sorted(expected - found)
+                    unexpected = sorted(found - expected)
+                    raise ValueError(
+                        "Muse-Glimmer DFlash2 EXL3 sidecar modules do not match the draft layout: "
+                        f"missing {missing}, unexpected {unexpected}"
+                    )
             weights_format = "exl3"
         elif (
             isinstance(qcfg, dict)

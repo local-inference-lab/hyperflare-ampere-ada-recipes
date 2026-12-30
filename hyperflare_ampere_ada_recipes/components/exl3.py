@@ -36,11 +36,8 @@ releases all GPU scratch buffers.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
-import math
-import numbers
 from typing import Any
 import weakref
 
@@ -55,9 +52,18 @@ from ignition.preparation.scratch import ScratchArena
 from ignition.preparation.triton import launch_triton, prepare_triton
 from ignition.preparation.tuning import declare, register_finalizer
 
-EXL3_MUL1_SENTINEL = 0x83DCD12D
-EXL3_EXPERT_BITS: tuple[int | float, ...] = (1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6)
-EXL3_DENSE_BITS: tuple[int | float, ...] = (1, 1.5, 2, 2.5, 3, 3.5, 4, 5, 6)
+from .exl3_metadata import (
+    EXL3_DENSE_BITS,
+    EXL3_EXPERT_BITS,
+    EXL3_MUL1_SENTINEL,
+    _exl3_bits_from_tile_i16,
+    _exl3_half_bits,
+    _normalize_exl3_bits,
+    exl3_bits_from_shape as _exl3_bits_from_shape,
+    is_exl3_quantization,
+    validate_mul1_sentinel_value as _validate_mul1_sentinel_value,
+)
+
 _LOCK_ELEMENTS = 262_144
 _SMALL_M_MOE_FALLBACK_CHUNK_TOKENS = 128
 _MAX_SMALL_M_MOE_TOKENS = 16
@@ -91,81 +97,6 @@ def retained_storage_context():
     return nullcontext() if storage is None else storage.retained_storage()
 
 
-def is_exl3_quantization(quant: object) -> bool:
-    """Return whether a checkpoint ``quantization_config`` declares EXL3 weights."""
-    return (
-        isinstance(quant, Mapping)
-        and str(quant.get("quant_method", "")).strip().lower() == "exl3"
-    )
-
-
-def _normalize_exl3_bits(
-    bits: object, *, allowed: tuple[int | float, ...] = EXL3_DENSE_BITS
-) -> int | float:
-    """Validate and canonicalize an EXL3 bitrate (integer rates as ``int``, half-bit rates as ``float``)."""
-    if isinstance(bits, bool):
-        raise ValueError(
-            f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
-        )
-    if isinstance(bits, numbers.Integral):
-        canonical: int | float = int(bits)
-    elif isinstance(bits, numbers.Real):
-        value = float(bits)
-        if not math.isfinite(value):
-            raise ValueError(
-                f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
-            )
-        doubled = value * 2.0
-        if not doubled.is_integer():
-            raise ValueError(
-                f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
-            )
-        half = int(doubled)
-        if value != half / 2.0:
-            raise ValueError(
-                f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
-            )
-        canonical = half // 2 if half % 2 == 0 else half / 2.0
-    else:
-        raise ValueError(
-            f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
-        )
-    if not any(type(v) is type(canonical) and v == canonical for v in allowed):
-        raise ValueError(
-            f"unsupported EXL3 MUL1 bitrate {bits!r}; expected one of {allowed}"
-        )
-    return canonical
-
-
-def _exl3_half_bits(
-    bits: int | float, *, allowed: tuple[int | float, ...] = EXL3_DENSE_BITS
-) -> int:
-    """Return ``2 * bits`` as an exact integer (for example ``2.5 -> 5``, ``3 -> 6``)."""
-    canonical = _normalize_exl3_bits(bits, allowed=allowed)
-    return canonical * 2 if type(canonical) is int else int(canonical * 2)
-
-
-def _exl3_bits_from_tile_i16(
-    tile_i16: int,
-    *,
-    allowed: tuple[int | float, ...],
-    name: str = "EXL3 trellis",
-) -> int | float:
-    """Decode and validate canonical EXL3 bitrate from a tile's int16 width (``8 * half_bits``)."""
-    if isinstance(tile_i16, bool) or tile_i16 <= 0 or tile_i16 % 8 != 0:
-        raise ValueError(
-            f"{name}: invalid tile width {tile_i16}; expected a positive multiple of 8"
-        )
-    half_bits = tile_i16 // 8
-    canonical: int | float = half_bits // 2 if half_bits % 2 == 0 else half_bits / 2.0
-    if not any(type(v) is type(canonical) and v == canonical for v in allowed):
-        raise ValueError(
-            f"{name}: unsupported EXL3 MUL1 bitrate K{canonical} (tile width {tile_i16}); "
-            f"expected one of {allowed}"
-        )
-    return canonical
-
-
 def exl3_bits_from_trellis(
     trellis: torch.Tensor | tuple[int, ...],
     *,
@@ -176,11 +107,7 @@ def exl3_bits_from_trellis(
     shape = (
         tuple(trellis.shape) if isinstance(trellis, torch.Tensor) else tuple(trellis)
     )
-    if len(shape) != 3 or shape[2] <= 0 or shape[2] % 8 != 0:
-        raise ValueError(
-            f"{name}: expected 3D EXL3 trellis shape [K//16, N//16, 8*2*bits], got {shape}"
-        )
-    return _exl3_bits_from_tile_i16(int(shape[2]), allowed=allowed, name=name)
+    return _exl3_bits_from_shape(shape, name=name, allowed=allowed)
 
 
 def validate_mul1_sentinel(value: torch.Tensor | int, *, name: str = "mul1") -> None:
@@ -195,16 +122,9 @@ def validate_mul1_sentinel(value: torch.Tensor | int, *, name: str = "mul1") -> 
                 f"{name}: expected int32/uint32 .mul1 sentinel, got {value.dtype}"
             )
         raw = int(value.item())
-    elif isinstance(value, int) and not isinstance(value, bool):
-        raw = int(value)
     else:
-        raise TypeError(f"{name}: invalid .mul1 sentinel type {type(value).__name__}")
-    masked = raw & 0xFFFFFFFF
-    if masked != EXL3_MUL1_SENTINEL:
-        raise ValueError(
-            f"{name}: expected EXL3 MUL1 sentinel {EXL3_MUL1_SENTINEL:#010x}, "
-            f"got {masked:#010x}"
-        )
+        raw = value
+    _validate_mul1_sentinel_value(raw, name=name)
 
 
 # ---------------------------------------------------------------------------

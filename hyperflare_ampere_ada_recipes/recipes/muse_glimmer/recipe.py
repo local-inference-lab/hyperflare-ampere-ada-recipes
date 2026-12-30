@@ -5,10 +5,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 import json
 from pathlib import Path
-import struct
 from types import MappingProxyType
 from typing import Any
 
@@ -19,6 +19,17 @@ from ignition.planning import ENGINE_CAPABILITIES
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
 from hyperflare_ampere_ada_recipes.components.capabilities import AMPERE_ADA_CAPABILITIES
+from hyperflare_ampere_ada_recipes.components.exl3_metadata import (
+    Exl3PackGeometry,
+    read_safetensors_headers,
+    read_shard_headers,
+    safetensors_index_shards,
+    sidecar_describes_modules,
+    stored_byte_count,
+    tensor_storage_bytes,
+    tensor_storage_entries,
+    validate_exl3_modules,
+)
 from hyperflare_ampere_ada_recipes.parameters import KvCacheDtypeParameters
 from .config import ModelConfig, PAGE_TOKENS, PREFIX
 from .draft_config import (
@@ -99,99 +110,157 @@ def _is_text_tensor_name(name: str) -> bool:
     return name.startswith(PREFIX + ".") or name.startswith("lm_head.")
 
 
-def _inspect_exl3_byte_sizes(metadata: Path, cfg: ModelConfig) -> tuple[int, int, int]:
-    """Compute (stored_bytes, device_bytes_without_embed, mapped_host_bytes) offline for an EXL3 checkpoint."""
-    embed_key = PREFIX + ".embed_tokens.weight"
-    index_path = metadata / "model.safetensors.index.json"
-    index_data = None
-    if index_path.is_file():
-        index_data = json.loads(index_path.read_text(encoding="utf-8"))
-        weight_map = index_data.get("weight_map")
-        if isinstance(weight_map, dict) and weight_map:
-            shard_names = sorted({str(shard) for shard in weight_map.values()})
-            shard_paths = [metadata / shard for shard in shard_names]
-            if all(path.is_file() for path in shard_paths):
-                stored_bytes = 0
-                text_bytes = 0
-                embed_bytes = 0
-                for shard_path in shard_paths:
-                    with shard_path.open("rb") as handle:
-                        header_len_raw = handle.read(8)
-                        if len(header_len_raw) != 8:
-                            raise UsageError(f"truncated safetensors header in {shard_path.name}")
-                        (header_len,) = struct.unpack("<Q", header_len_raw)
-                        header = json.loads(handle.read(header_len).decode("utf-8"))
-                    for name, entry in header.items():
-                        if name == "__metadata__":
-                            continue
-                        offsets = entry["data_offsets"]
-                        nbytes = int(offsets[1]) - int(offsets[0])
-                        stored_bytes += nbytes
-                        if _is_text_tensor_name(name):
-                            text_bytes += nbytes
-                        if name == embed_key:
-                            embed_bytes += nbytes
-                if text_bytes > 0:
-                    mapped = embed_bytes or _EMBEDDING_BF16_BYTES
-                    return stored_bytes, max(0, text_bytes - embed_bytes), mapped
+def _is_unused_by_recipe(name: str) -> bool:
+    """Return whether the recipe never loads ``name``; see weights.py, which reads only PREFIX.* and lm_head.* tensors."""
+    return not (_is_text_tensor_name(name) or name == "lm_head")
 
-    single_shard = metadata / "model.safetensors"
-    if single_shard.is_file():
-        with single_shard.open("rb") as handle:
-            header_len_raw = handle.read(8)
-            if len(header_len_raw) != 8:
-                raise UsageError(f"truncated safetensors header in {single_shard.name}")
-            (header_len,) = struct.unpack("<Q", header_len_raw)
-            header = json.loads(handle.read(header_len).decode("utf-8"))
-        stored_bytes = 0
+
+def _exl3_tensor_group(name: str) -> str | None:
+    if _is_text_tensor_name(name):
+        return "text"
+    if name.startswith(("model.vision_tower.", "model.vision_adapter.", "model.vision_projection.")):
+        return "vision"
+    return None
+
+
+def _index_total_bytes(metadata: Path) -> int:
+    index_path = metadata / "model.safetensors.index.json"
+    if not index_path.is_file():
+        return 0
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    meta = index.get("metadata") if isinstance(index, Mapping) else None
+    total = meta.get("total_size") if isinstance(meta, Mapping) else None
+    return int(total) if isinstance(total, int) and not isinstance(total, bool) else 0
+
+
+def _quantization_sidecar(metadata: Path, *, tolerant: bool):
+    """Load ``quantization_config.json``; with ``tolerant``, an unreadable file counts as absent."""
+    quant_path = metadata / "quantization_config.json"
+    if not quant_path.is_file():
+        return None
+    try:
+        parsed = json.loads(quant_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        if tolerant:
+            return None
+        raise UsageError(f"unreadable {quant_path.name}") from None
+    if parsed is None:
+        # JSON null is a present file without an object, not an absent sidecar.
+        if tolerant:
+            return None
+        raise UsageError("quantization_config.json must contain a JSON object")
+    return parsed
+
+
+def _validate_declared_exl3_modules(quant_raw, cfg: ModelConfig) -> None:
+    """Validate sidecar module metadata.
+
+    A sidecar that only lists byte counts, without module declarations or
+    trellis shapes, is a byte-only source and is not validated. The default
+    codebook is the sidecar's ``codebook``, else the ``codebook`` of the
+    recipe config's ``quantization`` section, matching what the loader reads.
+    """
+    if not isinstance(quant_raw, Mapping):
+        return
+    tensor_storage = quant_raw.get("tensor_storage")
+    if not sidecar_describes_modules(tensor_storage):
+        return
+    codebook = quant_raw.get("codebook")
+    if codebook is None:
+        codebook = cfg.quantization.get("codebook")
+    try:
+        validate_exl3_modules(
+            tensor_storage,
+            default_codebook=codebook,
+            skip_modules=_is_unused_by_recipe,
+        )
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise UsageError(str(exc)) from exc
+
+
+def _exl3_geometry(entries, *, strict: bool = False) -> Exl3PackGeometry:
+    try:
+        return Exl3PackGeometry.from_entries(
+            entries, _exl3_tensor_group, reject_invalid_trellis=strict, skip=_is_unused_by_recipe
+        )
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise UsageError(str(exc)) from exc
+
+
+def _inspect_exl3_byte_sizes(metadata: Path, cfg: ModelConfig) -> tuple[int, int, int]:
+    """Compute stored, device-without-embedding, and mapped-host bytes offline."""
+    metadata = Path(metadata)
+    embed_key = PREFIX + ".embed_tokens.weight"
+
+    def _text_bytes(entry_map) -> int:
+        return sum(nbytes for name, (_, nbytes) in entry_map.items() if _is_text_tensor_name(name))
+
+    try:
+        entries = read_safetensors_headers(metadata)
+        if (
+            entries is not None
+            and _text_bytes(entries) <= 0
+            and (metadata / "model.safetensors.index.json").is_file()
+            and (metadata / "model.safetensors").is_file()
+        ):
+            entries = read_shard_headers([metadata / "model.safetensors"])
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise UsageError(str(exc)) from exc
+    if entries is not None:
+        geometry = _exl3_geometry(entries, strict=True)
+        _validate_declared_exl3_modules(_quantization_sidecar(metadata, tolerant=True), cfg)
+        if PREFIX + ".embed_tokens.trellis" in entries and embed_key not in entries:
+            raise UsageError(
+                "the Muse Glimmer EXL3 recipe requires the BF16 "
+                f"`{embed_key}` tensor; an EXL3 embedding table cannot be loaded"
+            )
+        text = geometry.group("text") if "text" in geometry.groups else None
+        if text is not None and text.stored_bytes > 0:
+            embed_entry = entries.get(embed_key)
+            embed_bytes = embed_entry[1] if embed_entry is not None else 0
+            return (
+                geometry.stored_bytes,
+                max(0, text.stored_bytes - embed_bytes),
+                embed_bytes or _EMBEDDING_BF16_BYTES,
+            )
+
+    quant_raw = _quantization_sidecar(metadata, tolerant=False)
+    if quant_raw is not None and not isinstance(quant_raw, Mapping):
+        raise UsageError("quantization_config.json must contain a JSON object")
+    tensor_storage = quant_raw.get("tensor_storage") if isinstance(quant_raw, Mapping) else None
+    if isinstance(tensor_storage, Mapping) and tensor_storage:
+        if sidecar_describes_modules(tensor_storage):
+            try:
+                _exl3_geometry(tensor_storage_entries(tensor_storage))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise UsageError(str(exc)) from exc
+            _validate_declared_exl3_modules(quant_raw, cfg)
         text_bytes = 0
         embed_bytes = 0
-        for name, entry in header.items():
-            if name == "__metadata__":
-                continue
-            offsets = entry["data_offsets"]
-            nbytes = int(offsets[1]) - int(offsets[0])
-            stored_bytes += nbytes
-            if _is_text_tensor_name(name):
-                text_bytes += nbytes
-            if name == embed_key:
-                embed_bytes += nbytes
-        if text_bytes > 0:
-            mapped = embed_bytes or _EMBEDDING_BF16_BYTES
-            return stored_bytes, max(0, text_bytes - embed_bytes), mapped
-
-    quant_path = metadata / "quantization_config.json"
-    if quant_path.is_file():
-        quant_raw = json.loads(quant_path.read_text(encoding="utf-8"))
-        tensor_storage = quant_raw.get("tensor_storage")
-        if isinstance(tensor_storage, dict) and tensor_storage:
-            stored_from_qc = 0
-            text_bytes = 0
-            embed_bytes = 0
+        try:
             for entry in tensor_storage.values():
-                if not isinstance(entry, dict):
+                if not isinstance(entry, Mapping):
                     continue
                 stored = entry.get("stored_tensors")
-                if not isinstance(stored, dict):
+                if not isinstance(stored, Mapping):
                     continue
                 for name, meta in stored.items():
-                    if not isinstance(meta, dict):
+                    if not isinstance(meta, Mapping):
                         continue
-                    nbytes = int(meta.get("n_bytes", 0))
-                    stored_from_qc += nbytes
+                    nbytes = stored_byte_count(str(name), meta)
                     if _is_text_tensor_name(name):
                         text_bytes += nbytes
                     if name == embed_key:
                         embed_bytes += nbytes
-            if text_bytes > 0:
-                index_total = 0
-                if isinstance(index_data, dict):
-                    meta_obj = index_data.get("metadata")
-                    if isinstance(meta_obj, dict) and isinstance(meta_obj.get("total_size"), int):
-                        index_total = int(meta_obj["total_size"])
-                stored_bytes = max(stored_from_qc, index_total, text_bytes)
-                mapped = embed_bytes or _EMBEDDING_BF16_BYTES
-                return stored_bytes, max(0, text_bytes - embed_bytes), mapped
+            stored_from_qc = tensor_storage_bytes(tensor_storage)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise UsageError(str(exc)) from exc
+        if text_bytes > 0:
+            return (
+                max(stored_from_qc, _index_total_bytes(metadata), text_bytes),
+                max(0, text_bytes - embed_bytes),
+                embed_bytes or _EMBEDDING_BF16_BYTES,
+            )
 
     # Deterministic fallback when only config.json metadata is available.
     bits = float(cfg.quantization.get("bits", 2.6))
@@ -265,39 +334,30 @@ class MuseGlimmerParameters(RecipeParameters):
         return super().adjust_headroom_bytes(headroom_bytes, context)
 
 
+def _draft_shard_paths(assistant_dir: Path) -> list[Path]:
+    """Return the embedded draft's shards: those named in its index, else the single file, else globbed shards."""
+    shards = safetensors_index_shards(assistant_dir)
+    if shards:
+        return shards if all(path.is_file() for path in shards) else []
+    single = assistant_dir / "model.safetensors"
+    if single.is_file():
+        return [single]
+    return sorted(assistant_dir.glob("model-*.safetensors"))
+
+
 def _inspect_embedded_draft_bytes(metadata_dir: Path) -> int:
     """Return byte size of an embedded ``assistant/`` DFlash2 checkpoint, or ``DEFAULT_DRAFT_BYTES``."""
     assistant_dir = metadata_dir / "assistant"
     if not has_draft_checkpoint_files(assistant_dir):
         return DEFAULT_DRAFT_BYTES
-    shard_paths: list[Path] = []
-    index_path = assistant_dir / "model.safetensors.index.json"
-    if index_path.is_file():
-        index_data = json.loads(index_path.read_text(encoding="utf-8"))
-        weight_map = index_data.get("weight_map")
-        if isinstance(weight_map, dict) and weight_map:
-            shard_paths = [assistant_dir / str(s) for s in sorted(set(weight_map.values()))]
-    if not shard_paths:
-        single = assistant_dir / "model.safetensors"
-        if single.is_file():
-            shard_paths = [single]
-        else:
-            shard_paths = sorted(assistant_dir.glob("model-*.safetensors"))
-    if not shard_paths or not all(p.is_file() for p in shard_paths):
-        return DEFAULT_DRAFT_BYTES
-    total = 0
-    for shard_path in shard_paths:
-        with shard_path.open("rb") as handle:
-            header_len_raw = handle.read(8)
-            if len(header_len_raw) != 8:
-                raise UsageError(f"truncated safetensors header in assistant/{shard_path.name}")
-            (header_len,) = struct.unpack("<Q", header_len_raw)
-            header = json.loads(handle.read(header_len).decode("utf-8"))
-        for name, entry in header.items():
-            if name == "__metadata__":
-                continue
-            offsets = entry["data_offsets"]
-            total += int(offsets[1]) - int(offsets[0])
+    try:
+        shards = _draft_shard_paths(assistant_dir)
+        if not shards:
+            return DEFAULT_DRAFT_BYTES
+        entries = read_shard_headers(shards)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise UsageError(str(exc)) from exc
+    total = sum(nbytes for _, nbytes in entries.values())
     if total <= 0:
         return DEFAULT_DRAFT_BYTES
     cfg_path = assistant_dir / "config.json"
