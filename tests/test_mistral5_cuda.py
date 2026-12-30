@@ -381,9 +381,120 @@ def _check_routed_parity(op, inputs, pristine, output, experts, clamp_scale, h12
     torch.testing.assert_close(output.float(), expected, atol=1e-1, rtol=1e-1)
 
 
+def _check_decode_destinations(op, expected):
+    """Replay strided and misaligned copies through the shared output buffer."""
+    import torch
+
+    # A storage slice has its own base address. Its tensor offset can be zero
+    # even when the first element is two bytes past an aligned allocation.
+    backing = expected.new_full((expected.numel() + 2,), -17)
+    sliced = expected.new_empty(0).set_(
+        backing.untyped_storage()[2:-2], 0, expected.shape, expected.stride()
+    )
+    assert sliced.is_contiguous() and sliced.storage_offset() == 0
+    assert sliced.data_ptr() % 16 == 2
+    wide = expected.new_full((op.tokens, 2 * op.hidden_size), -17)
+    for dst in (sliced, wide[:, ::2]):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            result = op(output=dst)
+        assert result is dst
+        dst.fill_(float("nan"))
+        op._bucket_out.fill_(float("nan"))
+        graph.replay()
+        assert torch.equal(dst, expected)
+        assert torch.equal(op._bucket_out, expected)
+    assert backing[0].item() == backing[-1].item() == -17
+    assert torch.all(wide[:, 1::2] == -17)
+
+
+def _check_decode_addition_order(op):
+    """Make the FP32 association observable after conversion to FP16."""
+    import torch
+    from ignition.preparation.triton import launch_triton
+    from hyperflare_ampere_ada_recipes.components.exl3 import _reduce_mixed_rate_buckets_fp32_kernel
+
+    # Even lanes lose the small term if either large term absorbs it first.
+    # Odd lanes lose the unit increment if the accumulator rounds to FP16.
+    values = ((32768, 2048), (-32768, 1), (2**-11, -2048))
+    op._batched_bucket_counts.fill_(1)
+    for plane, (even, odd) in zip(op._batched_bucket_out, values, strict=True):
+        plane[:, ::2].fill_(even)
+        plane[:, 1::2].fill_(odd)
+    dst = torch.empty_like(op._bucket_out)
+    launch_triton(
+        _reduce_mixed_rate_buckets_fp32_kernel,
+        op._batched_reduce_compiled,
+        (op._batched_bucket_out, op._batched_bucket_counts, dst),
+        op._batched_reduce_grid,
+        **op._batched_reduce_opts,
+    )
+    assert torch.all(dst[:, ::2] == 2**-11)
+    assert torch.all(dst[:, 1::2] == 1)
+
+
+
+def _check_mixed_decode_replay(dispatcher, weights, inputs, session):
+    import torch
+
+    hidden, _, _ = inputs
+    ids = hidden.new_tensor([[0, 1, 2], [2, 3, 1], [1, -1, 3], [-1, -1, -1]], dtype=torch.int32)
+    routes = hidden.new_full(ids.shape, 1 / 3, dtype=torch.float32)
+    storage = hidden.new_empty(hidden.numel() + 1, dtype=torch.float16)
+    output = storage[1:].view_as(hidden)
+    op = dispatcher(hidden, weights, ids, routes, output, session=session, name="decode")
+    assert op._use_batched_small_m and not op._needs_fp32_bucket_accum
+    op._finalize()
+    assert not op._views_stale()
+
+    def views():
+        return (op._batched_bucket_ids, op._batched_bucket_weights, op._batched_bucket_counts,
+                op._batched_bucket_out, op._bucket_out)
+
+    old = views()
+    larger = dispatcher(
+        hidden.repeat(2, 1), weights, ids.repeat(2, 1), routes.repeat(2, 1),
+        output.repeat(2, 1), session=session, name="decode_larger",
+    )
+    assert larger._pool is op._pool and op._views_stale()
+    op()
+    assert not op._views_stale()
+    pool = op._pool
+    buffers = (pool.batched_bucket_ids, pool.batched_bucket_weights, pool.batched_bucket_counts,
+               pool.batched_bucket_out_by_dtype[output.dtype], pool.bucket_out_by_dtype[output.dtype])
+    for prev, bound, backing in zip(old, views(), buffers, strict=True):
+        assert prev.data_ptr() != bound.data_ptr() == backing.data_ptr()
+
+    active = ids.clone()
+    aligned = torch.empty_like(output)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        op(output=aligned)
+    for pattern in (active.new_full(active.shape, -1), active):
+        ids.copy_(pattern)
+        op._batched_bucket_out.fill_(float("nan"))
+        op._batched_bucket_counts.fill_(-1)
+        graph.replay()
+        expected = torch.zeros_like(output, dtype=torch.float32)
+        partial = torch.empty_like(output)
+        for index, bucket in enumerate(op._bucket_ops):
+            hit = (ids >= 0) & (weights.expert_to_bucket[ids.clamp_min(0)] == index)
+            counts = hit.sum(dim=1, dtype=torch.int32)
+            assert torch.equal(op._batched_bucket_counts[index], counts)
+            local = torch.where(hit, weights.expert_to_slot[ids.clamp_min(0)], -1)
+            bucket(hidden, local, torch.where(hit, routes, 0.0), output=partial, token_active_counts=counts)
+            # Empty buckets can leave their output untouched.
+            expected.add_(torch.where(counts[:, None] > 0, partial, 0.0))
+        assert torch.equal(aligned, expected.half())
+    assert torch.equal(output, aligned)
+    _check_decode_destinations(op, aligned)
+    _check_decode_addition_order(op)
+
+
 @pytest.mark.parametrize(
     ("t_rows", "layout"),
-    [(1, "mixed"), (4, "mixed"), (16, "mixed"), (16, "packed"), (16, "uniform")],
+    [(1, "mixed"), (4, "mixed"), (8, "mixed")]
+    + [(rows, layout) for rows in (16, 32) for layout in ("mixed", "packed", "uniform")],
 )
 def test_exl3_small_m_moe_and_mixed_rate_routed_experts_parity_cuda(t_rows, layout):
     device = _require_sm8x_cuda()
@@ -533,7 +644,7 @@ def test_exl3_small_m_moe_and_mixed_rate_routed_experts_parity_cuda(t_rows, layo
         )
         torch.testing.assert_close(out_b0.float(), b0_ref, atol=8e-2, rtol=8e-2)
 
-    # At 16 rows exercise both W4A16 dispatchers and the 1-bit fallback.
+    # Cover the 16-row decode limit and both W4A16 dispatchers above it.
     from ignition.preparation.tuning import RecordedPreparationSession
 
     inputs = (hidden, topk_ids, topk_weights)
@@ -558,11 +669,17 @@ def test_exl3_small_m_moe_and_mixed_rate_routed_experts_parity_cuda(t_rows, layo
         )
         if getattr(session, "_requests", None):
             session.tune()
-        if layout == "packed":
+        if layout == "uniform":
+            assert op._use_small_m == (t_rows <= 16)
+        elif t_rows <= 16:
+            assert op._use_batched_small_m and not op._needs_fp32_bucket_accum
+        elif layout == "packed":
             assert op._hoist_hadamard
-        elif layout == "uniform":
-            assert not op._use_small_m
+        else:
+            assert op._needs_fp32_bucket_accum
         _check_routed_parity(op, inputs, pristine, out_mixed, experts_ref, clamp_scale, h128)
+        if layout == "mixed" and t_rows == 4:
+            _check_mixed_decode_replay(dispatcher, mixed_weights, pristine, session)
         release_exl3_session_state(session)
 
 
