@@ -22,12 +22,14 @@ from hyperflare_ampere_ada_recipes.components.linear import (
     PreparedDenseLinear,
     PreparedHummingLinear,
 )
-from .draft_config import DraftConfig
+from hyperflare_ampere_ada_recipes.components.parallel import TensorParallelShard
+from .draft_config import DraftConfig, _with_exl3_header_bits
 from .weights import (
     _CheckpointReader,
     _load_exl3_linear,
     _load_int4_linear,
     _load_nvfp4_linear,
+    GlimmerLoader,
 )
 
 DraftDenseLinear = PreparedDenseLinear | DenseLinearWeight
@@ -94,7 +96,7 @@ class DraftLayerWeights:
 @weight_container(("fc", "hidden_norm", "norm", "selector", "layers", "context_kv"))
 @dataclass(frozen=True)
 class DraftWeights:
-    """Complete DFlash2 draft model weights resident on one Ampere/Ada GPU."""
+    """Draft model weights for a whole model or one tensor-parallel rank."""
 
     config: DraftConfig
     fc: DraftLinear
@@ -102,7 +104,7 @@ class DraftWeights:
     norm: torch.Tensor
     selector: DraftSelectorWeights
     layers: tuple[DraftLayerWeights, ...]
-    context_kv: DraftLinear | None
+    context_kv: DraftLinear | tuple[DraftLinear, ...] | None
     allocated_bytes: int = 0
 
     @classmethod
@@ -114,20 +116,56 @@ class DraftWeights:
         *,
         locks: torch.Tensor | None = None,
         progress=None,
+        shard: TensorParallelShard | None = None,
     ) -> DraftWeights:
+        """Load whole draft weights or one 128-aligned TP2 INT4/EXL3 rank.
+
+        The no-shard and TP1 paths retain the whole-model tensor layout. A TP2
+        shard partitions projection rows or input columns and replicates raw
+        assistant tensors. INT4 keeps its fused context K/V projection group;
+        EXL3 uses a second, identically sharded K/V copy.
+        """
         snap = Path(snapshot).resolve()
         dev = torch.device(device)
         cfg = DraftConfig.load(snap, target_config)
         manifest = inspect_indexed_checkpoint(snap)
         fmt = cfg.weights_format
+        if fmt == "exl3":
+            cfg = _with_exl3_header_bits(cfg, manifest.tensors)
         h = cfg.hidden
         inter = cfg.intermediate
         q_dim = cfg.heads * cfg.head_dim
         kv_dim = cfg.kv_heads * cfg.head_dim
         aux_dim = len(cfg.target_layer_ids) * h
+        group_size = cfg.int4_group_size if fmt == "int4" else None
+
+        if shard is not None and shard.world_size not in (1, 2):
+            raise ValueError("Muse-Glimmer draft supports TP=1 or TP=2")
+        sharded = shard is not None and shard.world_size > 1
+        if sharded and fmt not in ("int4", "exl3"):
+            raise ValueError("Muse-Glimmer draft tensor parallelism requires INT4 or EXL3 weights")
+
+        def _output_rows(extent: int):
+            if not sharded:
+                return None
+            return cfg._draft_output_rows(shard, extent)
+
+        def _input_columns(extent: int):
+            if not sharded:
+                return None
+            return cfg._draft_input_columns(shard, extent)
+
+        fc_rows = _output_rows(h)
+        q_rows = _output_rows(q_dim)
+        kv_rows = _output_rows(kv_dim)
+        inter_rows = _output_rows(inter)
+        o_columns = _input_columns(q_dim)
+        down_columns = _input_columns(inter)
 
         before = allocated_tensor_bytes(dev) if dev.type == "cuda" else 0
         with _CheckpointReader(manifest) as reader:
+            exl3_loader = GlimmerLoader(reader, dev) if sharded and fmt == "exl3" else None
+
             def _bf16(name: str) -> torch.Tensor:
                 t = reader.get(name).to(dtype=torch.bfloat16, device=dev)
                 out = persistent_copy(t) if dev.type == "cuda" else t.contiguous()
@@ -147,16 +185,37 @@ class DraftWeights:
                 record_numeric_tensor(out_w)
                 return DenseLinearWeight(weight=out_w)
 
-            def _linear(prefix: str, shape_n: int, shape_k: int) -> DraftLinear:
+            def _linear(
+                prefix: str,
+                shape_n: int,
+                shape_k: int,
+                *,
+                rows=None,
+                columns=None,
+            ) -> DraftLinear:
                 if fmt == "int4":
                     return _load_int4_linear(
-                        reader, (prefix,), shape_k=shape_k, expected_ns=(shape_n,), device=dev, locks=locks
+                        reader, (prefix,), shape_k=shape_k, expected_ns=(shape_n,), device=dev, locks=locks,
+                        group_size=group_size, rows=rows, columns=columns,
                     )
                 if fmt == "nvfp4":
                     return _load_nvfp4_linear(
                         reader, prefix, shape_n=shape_n, shape_k=shape_k, device=dev, locks=locks
                     )
                 if fmt == "exl3":
+                    if exl3_loader is not None:
+                        return exl3_loader.load_exl3_linear(
+                            prefix,
+                            expected_in=shape_k,
+                            # Check the checkpoint's padded width for every
+                            # projection; padded_rows controls the resident tail.
+                            expected_out=((shape_n + 127) // 128) * 128,
+                            rows=rows,
+                            columns=columns,
+                            padded_rows=True,
+                            default_codebook="mul1",
+                            expected_bits=cfg.exl3_expected_bits(prefix),
+                        )
                     return _load_exl3_linear(
                         reader,
                         prefix,
@@ -164,6 +223,7 @@ class DraftWeights:
                         shape_k=shape_k,
                         device=dev,
                         default_codebook="mul1",
+                        expected_bits=cfg.exl3_expected_bits(prefix),
                     )
                 return _dense(prefix, shape_n, shape_k)
 
@@ -186,7 +246,7 @@ class DraftWeights:
                 return t
 
             vocab = int(target_config.vocabulary)
-            fc = _linear("fc", h, aux_dim)
+            fc = _linear("fc", h, aux_dim, rows=fc_rows)
             hidden_norm = _checked_bf16("hidden_norm.weight", (h,))
             norm = _checked_bf16("norm.weight", (h,))
             selector = DraftSelectorWeights(
@@ -200,7 +260,8 @@ class DraftWeights:
             )
 
             # For INT4 fractional_q4 (no per-matrix global scalar), fuse all 5 context K/V projections into 1 GEMM.
-            context_kv: DraftLinear | None = None
+            context_kv: DraftLinear | tuple[DraftLinear, ...] | None = None
+            context_parts: list[DraftLinear] = []
             if fmt == "int4":
                 kv_prefixes = tuple(
                     key
@@ -214,6 +275,8 @@ class DraftWeights:
                     expected_ns=(kv_dim,) * (cfg.layers * 2),
                     device=dev,
                     locks=locks,
+                    group_size=group_size,
+                    rows=None if kv_rows is None else (kv_rows,) * len(kv_prefixes),
                 )
 
             layers: list[DraftLayerWeights] = []
@@ -227,6 +290,8 @@ class DraftWeights:
                         expected_ns=(q_dim, kv_dim, kv_dim),
                         device=dev,
                         locks=locks,
+                        group_size=group_size,
+                        rows=None if q_rows is None else (q_rows, kv_rows, kv_rows),
                     )
                     mlp_gate_up: DraftLinear | tuple[DraftLinear, DraftLinear] = _load_int4_linear(
                         reader,
@@ -235,16 +300,27 @@ class DraftWeights:
                         expected_ns=(inter, inter),
                         device=dev,
                         locks=locks,
+                        group_size=group_size,
+                        rows=None if inter_rows is None else (inter_rows, inter_rows),
                     )
                 else:
-                    q_w = _linear(f"{base}.self_attn.q_proj", q_dim, h)
-                    k_w = _linear(f"{base}.self_attn.k_proj", kv_dim, h)
-                    v_w = _linear(f"{base}.self_attn.v_proj", kv_dim, h)
+                    q_w = _linear(f"{base}.self_attn.q_proj", q_dim, h, rows=q_rows)
+                    k_w = _linear(f"{base}.self_attn.k_proj", kv_dim, h, rows=kv_rows)
+                    v_w = _linear(f"{base}.self_attn.v_proj", kv_dim, h, rows=kv_rows)
                     qkv = (q_w, k_w, v_w)
                     mlp_gate_up = (
-                        _linear(f"{base}.mlp.gate_proj", inter, h),
-                        _linear(f"{base}.mlp.up_proj", inter, h),
+                        _linear(f"{base}.mlp.gate_proj", inter, h, rows=inter_rows),
+                        _linear(f"{base}.mlp.up_proj", inter, h, rows=inter_rows),
                     )
+                    if sharded:
+                        # The context ring keeps a second, identically sharded K/V
+                        # copy. The no-shard EXL3 path does not read it.
+                        context_parts.extend(
+                            (
+                                _linear(f"{base}.self_attn.k_proj", kv_dim, h, rows=kv_rows),
+                                _linear(f"{base}.self_attn.v_proj", kv_dim, h, rows=kv_rows),
+                            )
+                        )
                 layers.append(
                     DraftLayerWeights(
                         input_layernorm=_checked_bf16(f"{base}.input_layernorm.weight", (h,)),
@@ -254,13 +330,15 @@ class DraftWeights:
                         q_norm=_checked_bf16(f"{base}.self_attn.q_norm.weight", (cfg.head_dim,)),
                         k_norm=_checked_bf16(f"{base}.self_attn.k_norm.weight", (cfg.head_dim,)),
                         qkv=qkv,
-                        o_proj=_linear(f"{base}.self_attn.o_proj", h, q_dim),
+                        o_proj=_linear(f"{base}.self_attn.o_proj", h, q_dim, columns=o_columns),
                         mlp_gate_up=mlp_gate_up,
-                        mlp_down=_linear(f"{base}.mlp.down_proj", h, inter),
+                        mlp_down=_linear(f"{base}.mlp.down_proj", h, inter, columns=down_columns),
                     )
                 )
                 if progress is not None and hasattr(progress, "advance"):
                     progress.advance(1)
+            if sharded and fmt == "exl3":
+                context_kv = tuple(context_parts)
         after = allocated_tensor_bytes(dev) if dev.type == "cuda" else 0
         return cls(
             config=cfg,

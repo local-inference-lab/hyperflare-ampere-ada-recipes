@@ -13,6 +13,8 @@ from pathlib import Path
 
 from ignition.preparation.quantization import quantized_layers
 
+from hyperflare_ampere_ada_recipes.components.parallel import TensorParallelShard
+
 PAGE_TOKENS = 128
 PREFIX = "model.language_model"
 WEIGHTS_FORMATS = ("int4", "nvfp4", "exl3")
@@ -29,6 +31,15 @@ class AttentionGeometry:
     rotary_dim: int
     theta: float
     window: int
+
+    def local(self, shard=None) -> tuple[int, int]:
+        """Return this rank's query-head and key/value-head counts."""
+        shard = TensorParallelShard(0, 1) if shard is None else shard
+        if shard.world_size == 1:
+            return self.heads, self.kv_heads
+        shard.partition(self.heads)
+        first, last = shard.replicated_partition(self.kv_heads)
+        return self.heads // shard.world_size, last - first
 
 
 @dataclass(frozen=True)
@@ -149,3 +160,10 @@ class ModelConfig:
             theta=theta,
             window=c["sliding_window"] if c["layer_types"][layer] == "sliding_attention" else -1,
         )
+
+    def vocabulary_partition(self, shard=None) -> tuple[int, int, int]:
+        """Return valid row bounds and the padded width owned by one rank."""
+        shard = TensorParallelShard(0, 1) if shard is None else shard
+        alignment = 128 if self.weights_format == "exl3" else 64
+        first, last = shard.padded_partition(self.vocabulary, alignment=alignment)
+        return first, min(last, self.vocabulary), last - first

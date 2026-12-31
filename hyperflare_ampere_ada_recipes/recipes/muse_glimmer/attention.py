@@ -11,6 +11,7 @@ import torch
 
 from ignition.preparation.persistent import persistent_copy
 
+from hyperflare_ampere_ada_recipes.components.collectives import PreparedAllReduce
 from hyperflare_ampere_ada_recipes.components.dflash2_kernels import (
     triton_commit_swa_verify,
     triton_stage_windows_fp8,
@@ -87,6 +88,7 @@ class AttentionScratch:
     output: torch.Tensor
     window_key: torch.Tensor | None
     window_value: torch.Tensor | None
+    partial: torch.Tensor | None = None
 
     @classmethod
     def allocate(
@@ -101,14 +103,16 @@ class AttentionScratch:
         buffers=None,
         fused: bool = True,
         include_window: bool = True,
+        shard=None,
     ) -> AttentionScratch:
         resolved_kv = resolve_kv_dtype(kv_dtype)
         geometries = [config.attention(i) for i in range(config.layers)]
         geometry = geometries[0]
-        q_width = geometry.heads * geometry.key_dim
-        kv_width = geometry.kv_heads * geometry.key_dim
-        v_width = geometry.kv_heads * geometry.value_dim
-        g_width = geometry.heads * geometry.value_dim
+        heads, kv_heads = geometry.local(shard)
+        q_width = heads * geometry.key_dim
+        kv_width = kv_heads * geometry.key_dim
+        v_width = kv_heads * geometry.value_dim
+        g_width = heads * geometry.value_dim
 
         def zeros(*shape, dtype=torch.bfloat16):
             if buffers is not None:
@@ -125,16 +129,16 @@ class AttentionScratch:
             v_slice = zeros(tokens, v_width)
             gate_slice = zeros(tokens, g_width)
 
-        q_normed = zeros(tokens, geometry.heads, geometry.key_dim)
+        q_normed = zeros(tokens, heads, geometry.key_dim)
         if include_window:
-            k_normed = zeros(tokens, geometry.kv_heads, geometry.key_dim)
+            k_normed = zeros(tokens, kv_heads, geometry.key_dim)
             window = max(a.window for a in geometries)
             pages = max(
                 (tokens + max(window, 0) + PAGE_TOKENS - 1) // PAGE_TOKENS,
                 requests * ((max(window, 0) + max(max_row_tokens, 0) + PAGE_TOKENS - 1) // PAGE_TOKENS),
             )
-            window_key = zeros(pages, PAGE_TOKENS, geometry.kv_heads, geometry.key_dim, dtype=resolved_kv)
-            window_value = zeros(pages, PAGE_TOKENS, geometry.kv_heads, geometry.value_dim, dtype=resolved_kv)
+            window_key = zeros(pages, PAGE_TOKENS, kv_heads, geometry.key_dim, dtype=resolved_kv)
+            window_value = zeros(pages, PAGE_TOKENS, kv_heads, geometry.value_dim, dtype=resolved_kv)
         else:
             k_normed = None
             window_key = None
@@ -148,11 +152,16 @@ class AttentionScratch:
             gate_slice=gate_slice,
             q_normed=q_normed,
             k_normed=k_normed,
-            attended=zeros(tokens, geometry.heads, geometry.value_dim),
-            gated=zeros(tokens, geometry.heads * geometry.value_dim),
+            attended=zeros(tokens, heads, geometry.value_dim),
+            gated=zeros(tokens, heads * geometry.value_dim),
             output=zeros(tokens, config.hidden),
             window_key=window_key,
             window_value=window_value,
+            partial=(
+                zeros(tokens, config.hidden)
+                if shard is not None and shard.world_size > 1
+                else None
+            ),
         )
 
     def rows(self, tokens: int) -> AttentionScratch:
@@ -184,6 +193,10 @@ class PreparedAttention(torch.nn.Module):
         verify_kv_record: tuple[torch.Tensor, torch.Tensor] | None = None,
         session=None,
         name_prefix: str = "",
+        shard=None,
+        runtime=None,
+        coordinator=None,
+        prefill_runtime=None,
     ) -> None:
         super().__init__()
         if mode not in ("prefill", "decode", "verify"):
@@ -191,6 +204,8 @@ class PreparedAttention(torch.nn.Module):
         self.layer = layer
         self.mode = mode
         self.geometry = config.attention(layer)
+        self.heads, self.kv_heads = self.geometry.local(shard)
+        self.shard = shard
         self.scratch = scratch
         self.kv_dtype = pool.kv_dtype
         self._active_metadata = None
@@ -271,10 +286,30 @@ class PreparedAttention(torch.nn.Module):
                     )
                     for part, (proj_name, dst) in zip(weights.qkv, slices, strict=True)
                 )
+        self.output_target = scratch.output
+        self.reduction = None
+        world_size = 1 if shard is None else shard.world_size
+        if world_size > 1:
+            if scratch.partial is None:
+                raise ValueError("TP2 attention requires partial output-projection storage")
+            self.output_target = scratch.partial
+            reduction_runtime = (
+                prefill_runtime if mode == "prefill" and prefill_runtime is not None else runtime
+            )
+            if reduction_runtime is None:
+                raise ValueError("TP2 attention requires a local all-reduce runtime")
+            self.reduction = PreparedAllReduce(
+                self.output_target,
+                scratch.output,
+                runtime=reduction_runtime,
+                session=session,
+                coordinator=coordinator,
+                name=f"{prefix}.output_reduce",
+            ).functional(session=session)
         self.o_proj = resolve_linear(
             weights.output,
             source=scratch.gated,
-            output=scratch.output,
+            output=self.output_target,
             device=device,
             locks=locks,
             warmup_tokens=warmup_tokens,
@@ -325,12 +360,12 @@ class PreparedAttention(torch.nn.Module):
                         self._verify_k_rec, self._verify_v_rec = verify_kv_record
                     else:
                         self._verify_k_rec = torch.zeros(
-                            (warmup_tokens, geometry.kv_heads, geometry.key_dim),
+                            (warmup_tokens, self.kv_heads, geometry.key_dim),
                             dtype=torch.bfloat16,
                             device=device,
                         )
                         self._verify_v_rec = torch.zeros(
-                            (warmup_tokens, geometry.kv_heads, geometry.value_dim),
+                            (warmup_tokens, self.kv_heads, geometry.value_dim),
                             dtype=torch.bfloat16,
                             device=device,
                         )
@@ -352,8 +387,8 @@ class PreparedAttention(torch.nn.Module):
             attention
             if attention is not None
             else FlashInferFA2PagedAttention(
-                num_qo_heads=geometry.heads,
-                num_kv_heads=geometry.kv_heads,
+                num_qo_heads=self.heads,
+                num_kv_heads=self.kv_heads,
                 head_dim_qk=geometry.key_dim,
                 head_dim_vo=geometry.value_dim,
                 page_size=PAGE_TOKENS,
@@ -386,10 +421,10 @@ class PreparedAttention(torch.nn.Module):
             projected = self.qkv_fused(flat, output=self.scratch.projected[:tokens])
             q_in, k_in, v_in, gate = projected.split(
                 (
-                    a.heads * a.key_dim,
-                    a.kv_heads * a.key_dim,
-                    a.kv_heads * a.value_dim,
-                    a.heads * a.value_dim,
+                    self.heads * a.key_dim,
+                    self.kv_heads * a.key_dim,
+                    self.kv_heads * a.value_dim,
+                    self.heads * a.value_dim,
                 ),
                 dim=-1,
             )
@@ -441,8 +476,8 @@ class PreparedAttention(torch.nn.Module):
                 k_in,
                 v_in,
                 q_out,
-                num_q_heads=a.heads,
-                num_kv_heads=a.kv_heads,
+                num_q_heads=self.heads,
+                num_kv_heads=self.kv_heads,
                 head_dim=a.key_dim,
                 eps=self.qk_norm_eps,
                 q_scale=self.query_factor,
@@ -474,8 +509,8 @@ class PreparedAttention(torch.nn.Module):
                 k_in,
                 v_in,
                 q_out,
-                num_q_heads=a.heads,
-                num_kv_heads=a.kv_heads,
+                num_q_heads=self.heads,
+                num_kv_heads=self.kv_heads,
                 head_dim=a.key_dim,
                 eps=self.qk_norm_eps,
                 q_scale=self.query_factor,
@@ -495,8 +530,8 @@ class PreparedAttention(torch.nn.Module):
                 k_in,
                 v_in,
                 q_out,
-                num_q_heads=a.heads,
-                num_kv_heads=a.kv_heads,
+                num_q_heads=self.heads,
+                num_kv_heads=self.kv_heads,
                 head_dim=a.key_dim,
                 eps=self.qk_norm_eps,
                 q_scale=self.query_factor,
@@ -504,7 +539,7 @@ class PreparedAttention(torch.nn.Module):
                 sin=sin,
                 k_out=k_out,
             )
-            v_view = v_in.reshape(tokens, a.kv_heads, a.value_dim).contiguous()
+            v_view = v_in.reshape(tokens, self.kv_heads, a.value_dim).contiguous()
             if self.mode == "verify":
                 assert (
                     self._verify_k_rec is not None
@@ -555,7 +590,9 @@ class PreparedAttention(torch.nn.Module):
             commit_window(self.value_cache, v_view, m.state_rows[0], m.starts[0], m.lengths[0])
 
         gated = fused_sigmoid_gate(attended, gate, self.scratch.gated[:tokens])
-        out = self.o_proj(gated, output=self.scratch.output[:tokens])
+        out = self.o_proj(gated, output=self.output_target[:tokens])
+        if self.reduction is not None:
+            out = self.reduction(self.output_target[:tokens], output=self.scratch.output[:tokens])
         return out.view_as(hidden_states), None
 
     def commit_verify(

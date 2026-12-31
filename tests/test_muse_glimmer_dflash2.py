@@ -7,7 +7,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+import math
 from pathlib import Path
+import struct
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +20,7 @@ from hyperflare_ampere_ada_recipes import recipes as recipe_registry
 from hyperflare_ampere_ada_recipes.recipes.muse_glimmer.config import ModelConfig
 from hyperflare_ampere_ada_recipes.recipes.muse_glimmer.draft_config import (
     DEFAULT_DRAFT_BYTES,
+    DEFAULT_DRAFT_CONTEXT_BYTES,
     DraftConfig,
     has_draft_checkpoint_files,
 )
@@ -117,6 +121,227 @@ def _sample_draft_dict(*, fmt: str = "int4") -> dict:
     return raw
 
 
+def _int4_tensor_specs(cfg: DraftConfig, vocabulary: int) -> dict[str, tuple[tuple[int, ...], str]]:
+    """Describe the tensors read by DraftWeights.load without allocating them."""
+    hidden = cfg.hidden
+    q_dim = cfg.heads * cfg.head_dim
+    kv_dim = cfg.kv_heads * cfg.head_dim
+    specs: dict[str, tuple[tuple[int, ...], str]] = {}
+
+    def bf16(name: str, shape: tuple[int, ...]) -> None:
+        specs[name] = (shape, "BF16")
+
+    def linear(prefix: str, shape_n: int, shape_k: int) -> None:
+        group_size = cfg.int4_group_size
+        specs[f"{prefix}.weight_packed"] = ((shape_n, shape_k // 2), "U8")
+        specs[f"{prefix}.weight_scale"] = ((shape_n, shape_k // group_size), "F16")
+        specs[f"{prefix}.weight_offset"] = ((shape_n, shape_k // group_size), "F16")
+
+    linear("fc", hidden, len(cfg.target_layer_ids) * hidden)
+    bf16("hidden_norm.weight", (hidden,))
+    bf16("norm.weight", (hidden,))
+    bf16("candidate_selector.hidden_projection.weight", (cfg.selector_rank, hidden))
+    bf16("candidate_selector.predecessor_codebook", (vocabulary, cfg.selector_rank))
+    bf16("candidate_selector.successor_codebook", (vocabulary, cfg.selector_rank))
+    conv_projection_rows = 2 * cfg.conv_taps * (hidden // cfg.conv_group)
+    for layer in range(cfg.layers):
+        base = f"layers.{layer}"
+        bf16(f"{base}.input_layernorm.weight", (hidden,))
+        bf16(f"{base}.post_attention_layernorm.weight", (hidden,))
+        for conv in ("attention_conv", "mlp_conv"):
+            bf16(f"{base}.{conv}.base_kernel", (2, cfg.conv_taps, hidden))
+            bf16(f"{base}.{conv}.kernel_projection.weight", (conv_projection_rows, hidden))
+        bf16(f"{base}.self_attn.q_norm.weight", (cfg.head_dim,))
+        bf16(f"{base}.self_attn.k_norm.weight", (cfg.head_dim,))
+        linear(f"{base}.self_attn.q_proj", q_dim, hidden)
+        linear(f"{base}.self_attn.k_proj", kv_dim, hidden)
+        linear(f"{base}.self_attn.v_proj", kv_dim, hidden)
+        linear(f"{base}.self_attn.o_proj", hidden, q_dim)
+        linear(f"{base}.mlp.gate_proj", cfg.intermediate, hidden)
+        linear(f"{base}.mlp.up_proj", cfg.intermediate, hidden)
+        linear(f"{base}.mlp.down_proj", hidden, cfg.intermediate)
+    return specs
+
+
+def _small_int4_draft_config() -> DraftConfig:
+    raw = _sample_draft_dict(fmt="int4")
+    raw.update(
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        vocab_size=512,
+        num_target_layers=1,
+    )
+    raw["dflash_config"] = {
+        "block_size": 16,
+        "mask_token_id": 201818,
+        "target_layer_ids": [0],
+        "conv_kernel_size": 2,
+        "conv_group_size": 16,
+        "selector_rank": 16,
+        "selector_top_k": 4,
+    }
+    return DraftConfig(raw=raw, weights_format="int4", group_size=256)
+
+
+def _write_small_int4_draft(directory: Path, cfg: DraftConfig) -> None:
+    import torch
+    from safetensors.torch import save_file
+
+    dtypes = {"U8": torch.uint8, "BF16": torch.bfloat16, "F16": torch.float16}
+    tensors = {
+        name: torch.zeros(shape, dtype=dtypes[dtype])
+        for name, (shape, dtype) in _int4_tensor_specs(cfg, 512).items()
+    }
+    save_file(tensors, str(directory / "model.safetensors"))
+
+
+def _write_sparse_int4_draft(
+    directory: Path, cfg: DraftConfig, vocabulary: int, *, overrides=None
+) -> int:
+    """Write a complete header and a sparse payload with no tensor data allocation."""
+    import math
+    import struct
+
+    dtype_bytes = {"U8": 1, "BF16": 2, "F16": 2, "F32": 4}
+    specs = _int4_tensor_specs(cfg, vocabulary)
+    if overrides:
+        specs.update(overrides)
+    header = {}
+    offset = 0
+    for name, (shape, dtype) in specs.items():
+        nbytes = math.prod(shape) * dtype_bytes[dtype]
+        header[name] = {
+            "dtype": dtype,
+            "shape": list(shape),
+            "data_offsets": [offset, offset + nbytes],
+        }
+        offset += nbytes
+    raw = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    path = directory / "model.safetensors"
+    with path.open("wb") as handle:
+        handle.write(struct.pack("<Q", len(raw)))
+        handle.write(raw)
+        handle.truncate(8 + len(raw) + offset)
+    return offset
+
+
+def _non_int4_tensor_specs(
+    cfg: DraftConfig, vocabulary: int, *, bitrates=None
+) -> tuple[dict, dict]:
+    """Describe the public loader's required and optional non-INT4 tensors."""
+    hidden = cfg.hidden
+    q_dim = cfg.heads * cfg.head_dim
+    kv_dim = cfg.kv_heads * cfg.head_dim
+    required = {}
+    optional = {}
+    raw_dtypes = ("BF16", "F16") if cfg.weights_format == "exl3" else ("BF16",)
+
+    def bf16(name: str, shape: tuple[int, ...]) -> None:
+        required[name] = (shape, raw_dtypes)
+
+    def linear(prefix: str, shape_n: int, shape_k: int) -> None:
+        if cfg.weights_format == "bf16":
+            required[f"{prefix}.weight"] = ((shape_n, shape_k), ("BF16",))
+        elif cfg.weights_format == "nvfp4":
+            required[f"{prefix}.weight"] = ((shape_n, shape_k // 2), ("U8",))
+            required[f"{prefix}.weight_scale"] = (
+                (shape_n, shape_k // 16),
+                ("F8_E4M3",),
+            )
+            required[f"{prefix}.weight_scale_2"] = ((), ("F32",))
+        elif cfg.weights_format == "exl3":
+            default_bits = cfg.raw["quantization_config"]["bits"]
+            bits = default_bits if bitrates is None else bitrates.get(prefix, default_bits)
+            padded_n = ((shape_n + 127) // 128) * 128
+            required[f"{prefix}.trellis"] = (
+                (shape_k // 16, padded_n // 16, int(bits * 16)),
+                ("I16",),
+            )
+            required[f"{prefix}.suh"] = ((shape_k,), ("F16",))
+            required[f"{prefix}.svh"] = ((padded_n,), ("F16",))
+            optional[f"{prefix}.mul1"] = ((), ("I32", "U32", "I64"))
+        else:
+            raise ValueError(cfg.weights_format)
+
+    linear("fc", hidden, len(cfg.target_layer_ids) * hidden)
+    bf16("hidden_norm.weight", (hidden,))
+    bf16("norm.weight", (hidden,))
+    bf16("candidate_selector.hidden_projection.weight", (cfg.selector_rank, hidden))
+    bf16("candidate_selector.predecessor_codebook", (vocabulary, cfg.selector_rank))
+    bf16("candidate_selector.successor_codebook", (vocabulary, cfg.selector_rank))
+    conv_projection_rows = 2 * cfg.conv_taps * (hidden // cfg.conv_group)
+    for layer in range(cfg.layers):
+        base = f"layers.{layer}"
+        bf16(f"{base}.input_layernorm.weight", (hidden,))
+        bf16(f"{base}.post_attention_layernorm.weight", (hidden,))
+        for conv in ("attention_conv", "mlp_conv"):
+            bf16(f"{base}.{conv}.base_kernel", (2, cfg.conv_taps, hidden))
+            bf16(f"{base}.{conv}.kernel_projection.weight", (conv_projection_rows, hidden))
+        bf16(f"{base}.self_attn.q_norm.weight", (cfg.head_dim,))
+        bf16(f"{base}.self_attn.k_norm.weight", (cfg.head_dim,))
+        linear(f"{base}.self_attn.q_proj", q_dim, hidden)
+        linear(f"{base}.self_attn.k_proj", kv_dim, hidden)
+        linear(f"{base}.self_attn.v_proj", kv_dim, hidden)
+        linear(f"{base}.self_attn.o_proj", hidden, q_dim)
+        linear(f"{base}.mlp.gate_proj", cfg.intermediate, hidden)
+        linear(f"{base}.mlp.up_proj", cfg.intermediate, hidden)
+        linear(f"{base}.mlp.down_proj", hidden, cfg.intermediate)
+    return required, optional
+
+
+def _write_sparse_non_int4_draft(
+    directory: Path,
+    cfg: DraftConfig,
+    vocabulary: int,
+    *,
+    bitrates=None,
+    sidecar=None,
+    overrides=None,
+) -> int:
+    required, optional = _non_int4_tensor_specs(cfg, vocabulary, bitrates=bitrates)
+    specs = {**required, **optional}
+    if overrides:
+        specs.update(overrides)
+    dtype_bytes = {
+        "U8": 1,
+        "I16": 2,
+        "I32": 4,
+        "U32": 4,
+        "I64": 8,
+        "F16": 2,
+        "BF16": 2,
+        "F32": 4,
+        "F8_E4M3": 1,
+    }
+    header = {}
+    offset = 0
+    for name, (shape, dtypes) in specs.items():
+        dtype = dtypes[0]
+        nbytes = math.prod(shape) * dtype_bytes[dtype]
+        header[name] = {
+            "dtype": dtype,
+            "shape": list(shape),
+            "data_offsets": [offset, offset + nbytes],
+        }
+        offset += nbytes
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "config.json").write_text(json.dumps(cfg.raw), encoding="utf-8")
+    if sidecar is not None:
+        (directory / "quantization_config.json").write_text(
+            json.dumps(sidecar), encoding="utf-8"
+        )
+    raw = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    path = directory / "model.safetensors"
+    with path.open("wb") as handle:
+        handle.write(struct.pack("<Q", len(raw)))
+        handle.write(raw)
+        handle.truncate(8 + len(raw) + offset)
+    return offset
+
+
 def _gpu(index: int, *, capability: tuple[int, int], total_gib: int = 24, free_gib: float = 23.5) -> planning.Gpu:
     return planning.Gpu(
         index=index,
@@ -138,10 +363,34 @@ def test_draft_config_validates_all_supported_formats_and_rejects_invalid(tmp_pa
         assert cfg.mask_token_id == 201818
         assert cfg.target_layer_ids == (1, 13, 25, 37, 49)
 
+    average_raw = _sample_draft_dict(fmt="exl3")
+    average_raw["quantization_config"]["bits"] = 3.99
+    average_cfg = DraftConfig.from_dict(average_raw, target)
+    assert average_cfg.exl3_default_bits == 3.99
+    average_raw["quantization_config"]["bits"] = 16
+    assert DraftConfig.from_dict(average_raw, target).exl3_default_bits == 16
+    average_raw["quantization_config"]["tensor_storage"] = {
+        "fc": {"bits_per_weight": 3.99}
+    }
+    with pytest.raises(ValueError, match="bitrate"):
+        DraftConfig.from_dict(average_raw, target)
+
     # Also detect fractional_q4 via sidecar packed_quant_config.json when config.json omits quantization_config.
     raw_no_q = _sample_draft_dict(fmt="bf16")
-    cfg_packed = DraftConfig.from_dict(raw_no_q, target, packed_quant={"format": "fractional_q4 packed INT4"})
+    cfg_packed = DraftConfig.from_dict(
+        raw_no_q,
+        target,
+        packed_quant={"format": "fractional_q4 packed INT4", "group_size": 256},
+    )
     assert cfg_packed.weights_format == "int4"
+    assert cfg_packed.int4_group_size == 256
+    assert cfg_packed.fractional_q4_projection_bytes(2, 512) == 528
+    with pytest.raises(ValueError, match="group_size.*256"):
+        DraftConfig.from_dict(
+            raw_no_q,
+            target,
+            packed_quant={"format": "fractional_q4 packed INT4", "group_size": 128},
+        )
 
     # Reject causal=True, bad softcap, bad group_size, bad codebook, and vocab mismatch.
     bad_causal = _sample_draft_dict(fmt="int4")
@@ -177,6 +426,133 @@ def test_draft_config_validates_all_supported_formats_and_rejects_invalid(tmp_pa
     assert not has_draft_checkpoint_files(d)
     (d / "model.safetensors").write_bytes(b"")
     assert has_draft_checkpoint_files(d)
+
+
+def test_exl3_average_only_planner_requires_per_tensor_metadata(tmp_path: Path):
+    raw = _sample_draft_dict(fmt="exl3")
+    raw["quantization_config"]["bits"] = 3.99
+    (tmp_path / "config.json").write_text(json.dumps(raw), encoding="utf-8")
+    cfg = DraftConfig.load(tmp_path, _sample_target_config())
+    assert cfg.exl3_tensor_bits is None
+    assert cfg.exl3_header_bits is None
+
+    with pytest.raises(
+        ValueError, match="per-tensor EXL3 bitrate metadata required.*tensor shapes"
+    ):
+        cfg.exl3_payload_bytes(cfg.raw["vocab_size"])
+
+
+@pytest.mark.parametrize(
+    "bits",
+    ("4", True, False, None, float("nan"), float("inf"), -float("inf"), 0, -1, 16.01),
+)
+def test_draft_config_rejects_invalid_exl3_average_bitrate(bits: object):
+    raw = _sample_draft_dict(fmt="exl3")
+    raw["quantization_config"]["bits"] = bits
+    with pytest.raises(ValueError, match="bitrate"):
+        DraftConfig.from_dict(raw, _sample_target_config())
+
+
+def test_int4_byte_derivations_match_loader_shapes():
+    target = _sample_target_config()
+    cfg = DraftConfig.from_dict(_sample_draft_dict(fmt="int4"), target)
+    assert cfg.fractional_q4_projection_bytes(6656, 33280) == 114_216_960
+    assert cfg.int4_payload_bytes(target.vocabulary) == 1_750_399_488
+    assert cfg.context_kv_bytes() == 35_143_680
+    assert DEFAULT_DRAFT_BYTES == 1_750_399_488
+    assert DEFAULT_DRAFT_CONTEXT_BYTES == 35_143_680
+    exl3 = DraftConfig.from_dict(_sample_draft_dict(fmt="exl3"), target)
+    assert exl3.context_kv_bytes() == 0
+
+
+def test_int4_loader_cpu_agrees_with_byte_derivations(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from hyperflare_ampere_ada_recipes.recipes.muse_glimmer import weights as weight_module
+    from hyperflare_ampere_ada_recipes.recipes.muse_glimmer import draft_weights as draft_weight_module
+    from hyperflare_ampere_ada_recipes.recipes.muse_glimmer.draft_weights import DraftWeights
+
+    cfg = _small_int4_draft_config()
+    _write_small_int4_draft(tmp_path, cfg)
+    original_make_int4 = weight_module.make_fractional_q4_humming_weight
+    original_load_int4 = draft_weight_module._load_int4_linear
+    group_sizes = []
+    loader_group_sizes = []
+
+    def record_group_size(*args, **kwargs):
+        group_sizes.append(kwargs.get("group_size"))
+        return original_make_int4(*args, **kwargs)
+
+    def record_loader_group_size(*args, **kwargs):
+        loader_group_sizes.append(kwargs.get("group_size"))
+        return original_load_int4(*args, **kwargs)
+
+    monkeypatch.setattr(weight_module, "make_fractional_q4_humming_weight", record_group_size)
+    monkeypatch.setattr(draft_weight_module, "_load_int4_linear", record_loader_group_size)
+    monkeypatch.setattr(
+        DraftConfig,
+        "load",
+        staticmethod(lambda _snapshot, _target_config: cfg),
+    )
+    loaded = DraftWeights.load(
+        tmp_path, SimpleNamespace(vocabulary=512), device="cpu"
+    )
+    assert len(loaded.layers) == 1
+    assert loaded.context_kv is not None
+    manifest = inspect_indexed_checkpoint(tmp_path)
+    stored_bytes = sum(tensor.nbytes for tensor in manifest.tensors.values())
+    assert stored_bytes == 451_072
+    assert cfg.int4_payload_bytes(512) == stored_bytes
+    context_names = [
+        f"layers.{layer}.self_attn.{kind}_proj.{suffix}"
+        for layer in range(cfg.layers)
+        for kind in ("k", "v")
+        for suffix in ("weight_packed", "weight_scale", "weight_offset")
+    ]
+    context_stored_bytes = sum(manifest.tensors[name].nbytes for name in context_names)
+    assert context_stored_bytes == 33_792
+    assert cfg.context_kv_bytes() == context_stored_bytes
+    assert group_sizes
+    assert set(group_sizes) == {256}
+    assert loader_group_sizes
+    assert set(loader_group_sizes) == {cfg.int4_group_size}
+
+
+def test_int4_loader_forwards_non_default_group_size(tmp_path, monkeypatch):
+    import torch
+    from safetensors.torch import save_file
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from hyperflare_ampere_ada_recipes.recipes.muse_glimmer import weights as weight_module
+
+    tensors = {
+        "proj.weight_packed": torch.randint(
+            0, 256, (256, 256), dtype=torch.uint8
+        ),
+        "proj.weight_scale": torch.ones((256, 4), dtype=torch.float16),
+        "proj.weight_offset": torch.ones((256, 4), dtype=torch.float16),
+    }
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+    original_make_int4 = weight_module.make_fractional_q4_humming_weight
+    observed_group_sizes = []
+
+    def record_group_size(*args, **kwargs):
+        observed_group_sizes.append(kwargs.get("group_size"))
+        return original_make_int4(*args, **kwargs)
+
+    monkeypatch.setattr(weight_module, "make_fractional_q4_humming_weight", record_group_size)
+    with weight_module._CheckpointReader(inspect_indexed_checkpoint(tmp_path)) as reader:
+        loaded = weight_module._load_int4_linear(
+            reader,
+            ("proj",),
+            shape_k=512,
+            expected_ns=(256,),
+            device=torch.device("cpu"),
+            group_size=128,
+        )
+    assert observed_group_sizes == [128]
+    assert loaded.weight_schema.weight_scale_group_size == 128
+    assert (loaded.shape_n, loaded.shape_k) == (256, 512)
 
 
 def test_dflash2_pool_layout_and_contract_cursor():
@@ -250,6 +626,510 @@ def test_dflash2_planning_fit_on_24gib_sm86_and_plain_fallback(monkeypatch):
     plain_plan = planning.fit(ampere_recipe, exl3_ckpt, sm86, parameters=plain_params)
     assert plain_plan.fits
     assert plain_plan.pages > dflash_plan.pages
+
+
+@pytest.mark.parametrize("checkpoint_index", (0, 2))
+@pytest.mark.parametrize("invalid_field", ("context", "overlay"))
+def test_muse_glimmer_checkpoints_keep_base_validation(checkpoint_index: int, invalid_field: str):
+    checkpoint = RECIPE.checkpoints[checkpoint_index]
+    if invalid_field == "context":
+        with pytest.raises(ValueError, match="checkpoint context"):
+            replace(checkpoint, context=63)
+    else:
+        with pytest.raises(ValueError, match="checkpoint overlay"):
+            replace(checkpoint, overlay=object())
+
+
+def test_speculative_plans_use_shard_aware_draft_and_context_bytes(monkeypatch):
+    from ignition.errors import UsageError
+    from ignition.parameters import ParameterContext
+    from hyperflare_ampere_ada_recipes.components.parallel import TensorParallelShard
+    from hyperflare_ampere_ada_recipes.recipes.muse_glimmer import recipe as recipe_module
+    from hyperflare_ampere_ada_recipes.recipes.muse_glimmer.recipe import (
+        _exl3_tp2_replicated_weight_bytes,
+    )
+
+    monkeypatch.setattr(
+        planning,
+        "ENGINE_CAPABILITIES",
+        (*planning.ENGINE_CAPABILITIES, (8, 0), (8, 6)),
+    )
+    sm86 = (_gpu(0, capability=(8, 6), total_gib=24, free_gib=23.5),)
+    two_gpus = (
+        _gpu(0, capability=(8, 6), total_gib=24, free_gib=23.5),
+        _gpu(1, capability=(8, 6), total_gib=24, free_gib=23.5),
+    )
+    checkpoint = recipe_registry.resolve("muse-glimmer-1.5-30b-exl3").checkpoint
+    plain_parameters = replace(RECIPE.parameters, speculation=None)
+
+    plain_plan = planning.fit(RECIPE, checkpoint, sm86, parameters=plain_parameters)
+    speculative_plan = planning.fit(RECIPE, checkpoint, sm86, parameters=RECIPE.parameters)
+    two_gpu_plan = planning.fit(RECIPE, checkpoint, two_gpus, parameters=RECIPE.parameters)
+    assert plain_plan.world_size == 1
+    assert speculative_plan.world_size == 1
+    assert two_gpu_plan.world_size == 2
+
+    import ignition.preparation.rank_group as rank_group
+
+    captured = {}
+
+    def fake_prepare_group(snapshot, config, prepare, **kwargs):
+        captured.update(snapshot=snapshot, config=config, prepare=prepare, **kwargs)
+        return "prepared-group"
+
+    monkeypatch.setattr(
+        recipe_module, "_resolve_draft_snapshot", lambda snapshot, plan: Path("draft")
+    )
+    monkeypatch.setattr(rank_group, "prepare_group", fake_prepare_group)
+    assert recipe_module.prepare(
+        "snapshot",
+        two_gpu_plan,
+        compile_forwards=False,
+        kernel_cache=None,
+        progress=None,
+    ) == "prepared-group"
+    assert captured["config"].devices == (0, 1)
+    assert captured["config"].dflash
+    with pytest.raises(UsageError, match="two-host TP2"):
+        recipe_module.prepare(
+            "snapshot",
+            two_gpu_plan,
+            compile_forwards=False,
+            kernel_cache=None,
+            progress=None,
+            ranks=("host-a", "host-b"),
+        )
+    assert speculative_plan.weights_bytes - plain_plan.weights_bytes == 1_785_543_168
+
+    world2_context = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=checkpoint,
+        root=RECIPE.parameters,
+        defaults=RECIPE.parameters,
+        world_size=2,
+        gpus=two_gpus,
+    )
+    RECIPE.parameters.validate(world2_context)
+    base = RECIPE.base_weights_bytes(checkpoint, 2, RECIPE.parameters.speculation)
+    draft_free_base = RECIPE.base_weights_bytes(checkpoint, 2, None)
+    target_allowance = _exl3_tp2_replicated_weight_bytes(checkpoint.head_bits)
+    draft_config = DraftConfig.from_dict(
+        _sample_draft_dict(fmt="int4"), _sample_target_config()
+    )
+    shard = TensorParallelShard(0, 2)
+    shard_draft_bytes = draft_config.int4_payload_bytes(
+        draft_config.raw["vocab_size"], shard
+    ) + draft_config.context_kv_bytes(shard)
+    assert RECIPE.parameters.adjust_weights_bytes(base, world2_context) == (
+        draft_free_base + target_allowance + shard_draft_bytes
+    )
+
+
+@pytest.mark.parametrize("fmt", ("int4", "exl3"))
+def test_world2_speculative_hook_matches_shard_aware_loader(fmt, monkeypatch):
+    from ignition.parameters import ParameterContext
+    from hyperflare_ampere_ada_recipes.components.parallel import TensorParallelShard
+    from hyperflare_ampere_ada_recipes.recipes.muse_glimmer.recipe import (
+        _exl3_tp2_replicated_weight_bytes,
+    )
+
+    target = _sample_target_config()
+    monkeypatch.setattr(
+        planning,
+        "ENGINE_CAPABILITIES",
+        (*planning.ENGINE_CAPABILITIES, (8, 0), (8, 6)),
+    )
+    draft_config = DraftConfig.from_dict(_sample_draft_dict(fmt=fmt), target)
+    shard = TensorParallelShard(0, 2)
+    sentinel_bytes = 8 if fmt == "exl3" else 0
+    projection_count = 1 + draft_config.layers * 7
+    context_projection_count = draft_config.layers * 2
+    if fmt == "int4":
+        whole_draft_bytes = draft_config.int4_payload_bytes(target.vocabulary)
+        whole_context_bytes = draft_config.context_kv_bytes()
+        shard_draft_bytes = (
+            draft_config.int4_payload_bytes(target.vocabulary, shard)
+            + draft_config.context_kv_bytes(shard)
+        )
+    else:
+        whole_draft_bytes = draft_config.exl3_payload_bytes(
+            target.vocabulary, sentinel_bytes=sentinel_bytes
+        )
+        whole_context_bytes = draft_config.context_kv_bytes()
+        shard_draft_bytes = (
+            draft_config.exl3_payload_bytes(
+                target.vocabulary, shard, sentinel_bytes=sentinel_bytes
+            )
+            + draft_config.context_kv_bytes(shard, sentinel_bytes=sentinel_bytes)
+        )
+    checkpoint = replace(
+        RECIPE.checkpoints[2],
+        device_bytes=whole_draft_bytes + 101,
+        expansion_bytes=7,
+        draft_bytes=whole_draft_bytes,
+        draft_context_bytes=whole_context_bytes,
+        draft_config=draft_config,
+        draft_sentinel_bytes=projection_count * sentinel_bytes,
+        draft_context_sentinel_bytes=context_projection_count * sentinel_bytes,
+    )
+    context = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=checkpoint,
+        root=RECIPE.parameters,
+        defaults=RECIPE.parameters,
+        world_size=2,
+        gpus=(_gpu(0, capability=(8, 6)), _gpu(1, capability=(8, 6))),
+    )
+    RECIPE.parameters.validate(context)
+    two_gpu_plan = planning.fit(
+        RECIPE, checkpoint, context.gpus, parameters=RECIPE.parameters
+    )
+    assert two_gpu_plan.world_size == 2
+    speculative_base = RECIPE.base_weights_bytes(
+        checkpoint, 2, RECIPE.parameters.speculation
+    )
+    draft_free_base = RECIPE.base_weights_bytes(checkpoint, 2, None)
+    expected = (
+        draft_free_base
+        + _exl3_tp2_replicated_weight_bytes(checkpoint.head_bits)
+        + shard_draft_bytes
+    )
+    assert RECIPE.parameters.adjust_weights_bytes(speculative_base, context) == expected
+
+
+def test_draft_free_plans_ignore_draft_accounting_metadata():
+    from ignition.parameters import ParameterContext
+    from hyperflare_ampere_ada_recipes.recipes.muse_glimmer.recipe import (
+        _exl3_tp2_replicated_weight_bytes,
+    )
+
+    checkpoint = recipe_registry.resolve("muse-glimmer-1.5-30b-exl3").checkpoint
+    tagged = replace(checkpoint, draft_context_bytes=checkpoint.draft_context_bytes + 123)
+    one_gpu = (_gpu(0, capability=(8, 6)),)
+    two_gpus = (_gpu(0, capability=(8, 6)), _gpu(1, capability=(8, 6)))
+    for world_size, gpus in ((1, one_gpu), (2, two_gpus)):
+        plain_parameters = replace(RECIPE.parameters, speculation=None)
+        context = ParameterContext(
+            recipe=RECIPE,
+            checkpoint=checkpoint,
+            root=plain_parameters,
+            defaults=RECIPE.parameters,
+            world_size=world_size,
+            gpus=gpus,
+        )
+        tagged_context = replace(context, checkpoint=tagged)
+        base = RECIPE.base_weights_bytes(checkpoint, world_size, None)
+        target_allowance = (
+            _exl3_tp2_replicated_weight_bytes(checkpoint.head_bits) if world_size == 2 else 0
+        )
+        expected = base + target_allowance
+        assert RECIPE.parameters.adjust_weights_bytes(base, context) == expected
+        assert RECIPE.parameters.adjust_weights_bytes(base, tagged_context) == expected
+
+
+def test_embedded_assistant_header_separates_payload_and_context_copy(tmp_path: Path):
+    import torch
+    from safetensors.torch import save_file
+    from ignition.errors import UsageError
+    from hyperflare_ampere_ada_recipes.recipes.muse_glimmer.recipe import (
+        _inspect_embedded_draft_accounting,
+    )
+
+    target = _sample_target_config()
+    root_config = {
+        "model_type": "muse_glimmer",
+        "architectures": ["MuseGlimmerForConditionalGeneration"],
+        "text_config": target.text,
+        "quantization_config": {"quant_method": "exl3", "codebook": "mul1", "bits": 2.6},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(root_config), encoding="utf-8")
+    assistant = tmp_path / "assistant"
+    assistant.mkdir()
+    draft_raw = _sample_draft_dict(fmt="int4")
+    (assistant / "config.json").write_text(json.dumps(draft_raw), encoding="utf-8")
+    draft_cfg = DraftConfig.from_dict(draft_raw, target)
+    payload_bytes = _write_sparse_int4_draft(assistant, draft_cfg, target.vocabulary)
+    assert payload_bytes == 1_750_399_488
+
+    assert _inspect_embedded_draft_accounting(tmp_path, target) == (
+        1_750_399_488,
+        35_143_680,
+    )
+    replacement = replace(
+        RECIPE.checkpoints[2], repository="custom-exl3-target", served_model_name=""
+    )
+    inspected = RECIPE.inspect_replacement(tmp_path, replacement)
+    assert inspected.draft_bytes == 1_750_399_488
+    assert inspected.draft_context_bytes == 35_143_680
+    assert inspected.draft_config.weights_format == "int4"
+    assert inspected.draft_sentinel_bytes == 0
+    assert inspected.draft_context_sentinel_bytes == 0
+
+    # A payload-only header is not a complete loader checkpoint and must not
+    # acquire a full context-K/V estimate from the draft configuration.
+    save_file(
+        {"payload": torch.ones((4,), dtype=torch.float32)},
+        str(assistant / "model.safetensors"),
+    )
+    with pytest.raises(UsageError, match="tensor metadata"):
+        _inspect_embedded_draft_accounting(tmp_path, target)
+
+
+def test_embedded_assistant_accepts_f32_int4_scale_and_offset(tmp_path: Path):
+    import json
+    from hyperflare_ampere_ada_recipes.recipes.muse_glimmer.recipe import (
+        _inspect_embedded_draft_accounting,
+    )
+
+    target = _sample_target_config()
+    root_config = {
+        "model_type": "muse_glimmer",
+        "architectures": ["MuseGlimmerForConditionalGeneration"],
+        "text_config": target.text,
+        "quantization_config": {"quant_method": "exl3", "codebook": "mul1", "bits": 2.6},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(root_config), encoding="utf-8")
+    assistant = tmp_path / "assistant"
+    assistant.mkdir()
+    draft_raw = _sample_draft_dict(fmt="int4")
+    (assistant / "config.json").write_text(json.dumps(draft_raw), encoding="utf-8")
+    cfg = DraftConfig.from_dict(draft_raw, target)
+    specs = _int4_tensor_specs(cfg, target.vocabulary)
+    overrides = {
+        name: (specs[name][0], "F32")
+        for name in ("fc.weight_scale", "fc.weight_offset")
+    }
+    payload_bytes = _write_sparse_int4_draft(
+        assistant, cfg, target.vocabulary, overrides=overrides
+    )
+    assert _inspect_embedded_draft_accounting(tmp_path, target) == (
+        payload_bytes,
+        cfg.context_kv_bytes(),
+    )
+
+
+def test_inspected_exl3_draft_preserves_shard_accounting(tmp_path: Path):
+    from ignition.parameters import ParameterContext
+    from hyperflare_ampere_ada_recipes.components.parallel import TensorParallelShard
+    from hyperflare_ampere_ada_recipes.recipes.muse_glimmer.recipe import (
+        _exl3_tp2_replicated_weight_bytes,
+    )
+
+    target = _sample_target_config()
+    root_config = {
+        "model_type": "muse_glimmer",
+        "architectures": ["MuseGlimmerForConditionalGeneration"],
+        "text_config": target.text,
+        "quantization_config": {"quant_method": "exl3", "codebook": "mul1", "bits": 2.6},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(root_config), encoding="utf-8")
+    assistant = tmp_path / "assistant"
+    draft_config = DraftConfig.from_dict(_sample_draft_dict(fmt="exl3"), target)
+    _write_sparse_non_int4_draft(assistant, draft_config, target.vocabulary)
+    replacement = replace(
+        RECIPE.checkpoints[2], repository="custom-exl3-target", served_model_name=""
+    )
+    inspected = RECIPE.inspect_replacement(tmp_path, replacement)
+    assert inspected.draft_config == draft_config
+    assert inspected.draft_sentinel_bytes == 36 * 4
+    assert inspected.draft_context_sentinel_bytes == 10 * 4
+
+    shard = TensorParallelShard(0, 2)
+    shard_draft_bytes = (
+        draft_config.exl3_payload_bytes(target.vocabulary, shard)
+        + inspected.draft_sentinel_bytes
+        + draft_config.context_kv_bytes(shard)
+        + inspected.draft_context_sentinel_bytes
+    )
+    context = ParameterContext(
+        recipe=RECIPE,
+        checkpoint=inspected,
+        root=RECIPE.parameters,
+        defaults=RECIPE.parameters,
+        world_size=2,
+    )
+    base = RECIPE.base_weights_bytes(inspected, 2, RECIPE.parameters.speculation)
+    draft_free_base = RECIPE.base_weights_bytes(inspected, 2, None)
+    assert RECIPE.parameters.adjust_weights_bytes(base, context) == (
+        draft_free_base
+        + _exl3_tp2_replicated_weight_bytes(inspected.head_bits)
+        + shard_draft_bytes
+    )
+
+
+def test_embedded_assistant_rejects_incomplete_exl3_header(tmp_path: Path):
+    import torch
+    from safetensors.torch import save_file
+    from ignition.errors import UsageError
+    from hyperflare_ampere_ada_recipes.recipes.muse_glimmer.recipe import (
+        _inspect_embedded_draft_accounting,
+    )
+
+    target = _sample_target_config()
+    assistant = tmp_path / "assistant"
+    assistant.mkdir()
+    (assistant / "config.json").write_text(
+        json.dumps(_sample_draft_dict(fmt="exl3")), encoding="utf-8"
+    )
+    save_file(
+        {"payload": torch.ones((4,), dtype=torch.float32)},
+        str(assistant / "model.safetensors"),
+    )
+    with pytest.raises(UsageError, match="tensor metadata"):
+        _inspect_embedded_draft_accounting(tmp_path, target)
+
+
+@pytest.mark.parametrize("fmt", ("exl3", "nvfp4", "bf16"))
+@pytest.mark.parametrize("mutation", ("shape", "dtype"))
+def test_embedded_assistant_rejects_malformed_non_int4_metadata(
+    tmp_path: Path, fmt: str, mutation: str
+):
+    from ignition.errors import UsageError
+    from hyperflare_ampere_ada_recipes.recipes.muse_glimmer.recipe import (
+        _inspect_embedded_draft_accounting,
+    )
+
+    target = _sample_target_config()
+    raw = _sample_draft_dict(fmt=fmt)
+    if fmt == "exl3":
+        raw["quantization_config"]["bits"] = 3
+    cfg = DraftConfig.from_dict(raw, target)
+    required, _ = _non_int4_tensor_specs(cfg, target.vocabulary)
+    _write_sparse_non_int4_draft(tmp_path / "assistant", cfg, target.vocabulary)
+    total, context = _inspect_embedded_draft_accounting(tmp_path, target)
+    assert total > 0
+    assert context == 0
+
+    name = "fc.trellis" if fmt == "exl3" else "fc.weight"
+    shape, dtypes = required[name]
+    overrides = {
+        name: ((1,), dtypes) if mutation == "shape" else (shape, ("F32",))
+    }
+    _write_sparse_non_int4_draft(
+        tmp_path / "assistant", cfg, target.vocabulary, overrides=overrides
+    )
+    with pytest.raises(UsageError, match="tensor metadata"):
+        _inspect_embedded_draft_accounting(tmp_path, target)
+
+
+@pytest.mark.parametrize(
+    ("fmt", "name", "dtype"),
+    (("nvfp4", "fc.weight_scale_2", "F32"), ("exl3", "fc.mul1", "I64")),
+)
+def test_embedded_assistant_accepts_one_element_scalar_metadata(
+    tmp_path: Path, fmt: str, name: str, dtype: str
+):
+    from ignition.errors import UsageError
+    from hyperflare_ampere_ada_recipes.recipes.muse_glimmer.recipe import (
+        _inspect_embedded_draft_accounting,
+    )
+
+    target = _sample_target_config()
+    raw = _sample_draft_dict(fmt=fmt)
+    if fmt == "exl3":
+        raw["quantization_config"]["bits"] = 3
+    cfg = DraftConfig.from_dict(raw, target)
+    assistant = tmp_path / "assistant"
+    _write_sparse_non_int4_draft(
+        assistant,
+        cfg,
+        target.vocabulary,
+        overrides={name: ((1,), (dtype,))},
+    )
+    assert _inspect_embedded_draft_accounting(tmp_path, target)[0] > 0
+
+    _write_sparse_non_int4_draft(
+        assistant,
+        cfg,
+        target.vocabulary,
+        overrides={name: ((2,), (dtype,))},
+    )
+    with pytest.raises(UsageError, match="tensor metadata"):
+        _inspect_embedded_draft_accounting(tmp_path, target)
+
+
+def test_embedded_assistant_rejects_exl3_bitrate_mismatch(tmp_path: Path):
+    from ignition.errors import UsageError
+    from hyperflare_ampere_ada_recipes.recipes.muse_glimmer.recipe import (
+        _inspect_embedded_draft_accounting,
+    )
+
+    target = _sample_target_config()
+    raw = _sample_draft_dict(fmt="exl3")
+    cfg = DraftConfig.from_dict(raw, target)
+    bitrates = {"fc": 5}
+    sidecar = {
+        "tensor_storage": {
+            "fc": {"quant_format": "exl3", "bits_per_weight": 5}
+        }
+    }
+    required, _ = _non_int4_tensor_specs(
+        cfg, target.vocabulary, bitrates=bitrates
+    )
+    assistant = tmp_path / "assistant"
+    _write_sparse_non_int4_draft(
+        assistant, cfg, target.vocabulary, bitrates=bitrates, sidecar=sidecar
+    )
+    assert _inspect_embedded_draft_accounting(tmp_path, target)[0] > 0
+
+    shape = required["fc.trellis"][0]
+    malformed_shape = (shape[0], shape[1], 48)
+    _write_sparse_non_int4_draft(
+        assistant,
+        cfg,
+        target.vocabulary,
+        bitrates=bitrates,
+        sidecar=sidecar,
+        overrides={"fc.trellis": (malformed_shape, ("I16",))},
+    )
+    with pytest.raises(UsageError, match="tensor metadata"):
+        _inspect_embedded_draft_accounting(tmp_path, target)
+
+
+@pytest.mark.parametrize("shard", (None, "tp1"))
+def test_nvfp4_draft_ignores_unrelated_int4_group_size(
+    tmp_path: Path, monkeypatch, shard
+):
+    from hyperflare_ampere_ada_recipes.components.parallel import TensorParallelShard
+    from hyperflare_ampere_ada_recipes.recipes.muse_glimmer.draft_weights import DraftWeights
+
+    raw = _sample_draft_dict(fmt="nvfp4")
+    raw.update(
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        vocab_size=512,
+        num_target_layers=1,
+        layer_types=["sliding_attention"],
+    )
+    raw["dflash_config"] = {
+        "block_size": 16,
+        "mask_token_id": 201818,
+        "target_layer_ids": [0],
+        "conv_kernel_size": 2,
+        "conv_group_size": 16,
+        "selector_rank": 16,
+        "selector_top_k": 4,
+    }
+    raw["quantization_config"]["group_size"] = 0
+    cfg = DraftConfig(raw=raw, weights_format="nvfp4")
+    _write_sparse_non_int4_draft(tmp_path, cfg, 512)
+    monkeypatch.setattr(
+        DraftConfig,
+        "load",
+        staticmethod(lambda _snapshot, _target_config: cfg),
+    )
+    shard_value = None if shard is None else TensorParallelShard(0, 1)
+    loaded = DraftWeights.load(
+        tmp_path,
+        SimpleNamespace(vocabulary=512, layers=1),
+        "cpu",
+        shard=shard_value,
+    )
+    assert loaded.fc.shape_n == 256
+    assert loaded.context_kv is None
 
 
 def test_preparation_config_validates_dflash_constraints(tmp_path: Path):

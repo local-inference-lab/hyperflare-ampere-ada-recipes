@@ -14,6 +14,7 @@ from ignition.components.sampling import RUNNING
 from ignition.components.state import save_hidden, scatter_rows
 from ignition.preparation.persistent import persistent_copy
 
+from hyperflare_ampere_ada_recipes.components.collectives import PreparedAllGather, PreparedAllReduce
 from hyperflare_ampere_ada_recipes.components.dflash2_kernels import (
     fused_context_kv_norm_rope_scatter,
     fused_draft_qk_norm_rope,
@@ -110,39 +111,122 @@ class PreparedContext:
         shared_buffers: dict[str, torch.Tensor | None] | None = None,
         session=None,
         name_prefix: str = "dflash.context.",
+        shard=None,
+        coordinator=None,
+        runtime=None,
+        vocabulary_runtime=None,
+        embedding_runtime=None,
     ) -> None:
         self.weights = draft_weights
         self.config = draft_weights.config
         self.pool = pool
         self.device = device
         self.max_tokens = int(max_tokens)
+        self.shard = shard
+        self.coordinator = coordinator
+        self.runtime = runtime
+        self.vocabulary_runtime = vocabulary_runtime
+        self.embedding_runtime = embedding_runtime
         cfg = self.config
         h = cfg.hidden
-        kv_dim = cfg.kv_heads * cfg.head_dim
+        world_size = getattr(shard, "world_size", 1) if shard is not None else 1
+        if world_size not in (1, 2):
+            raise ValueError("DFlash context supports world size 1 or 2")
+        self._context_tp2 = world_size == 2 and embedding_runtime is not None
+        if world_size == 2 and not self._context_tp2:
+            raise ValueError("TP2 context requires a hidden all-gather runtime")
+        if self._context_tp2 and (h % world_size or cfg.kv_heads % world_size):
+            raise ValueError("TP2 context requires divisible hidden and KV head counts")
+        self.local_kv_heads = (
+            cfg.kv_heads // world_size if self._context_tp2 else cfg.kv_heads
+        )
+        self.local_kv_dim = self.local_kv_heads * cfg.head_dim
+        kv_dim = self.local_kv_dim
         aux_dim = len(cfg.target_layer_ids) * h
+        local_hidden = h // world_size if self._context_tp2 else h
+        self.local_projected = None
+        self.hidden_gather = None
 
         if shared_buffers is not None:
             self.aux_buf = shared_buffers["aux_buf"]
             self.projected = shared_buffers["projected"]
             self.normed = shared_buffers["normed"]
+            self.local_projected = shared_buffers.get("local_projected")
             self._owns_buffers = False
         else:
             self.aux_buf = _alloc_zeros((self.max_tokens, aux_dim), torch.bfloat16, device, buffers)
             self.projected = _alloc_zeros((self.max_tokens, h), torch.bfloat16, device, buffers)
             self.normed = _alloc_zeros((self.max_tokens, h), torch.bfloat16, device, buffers)
+            if self._context_tp2:
+                self.local_projected = _alloc_zeros(
+                    (self.max_tokens, local_hidden), torch.bfloat16, device, buffers
+                )
             self._owns_buffers = True
 
+        fc_output = self.local_projected if self._context_tp2 else self.projected
+        if fc_output is None:
+            raise ValueError("TP2 context requires local fc projection storage")
         self.fc = _resolve_draft_linear(
             draft_weights.fc,
             source=self.aux_buf,
-            output=self.projected,
+            output=fc_output,
             device=device,
             locks=locks,
             warmup_tokens=self.max_tokens,
             session=session,
             name=f"{name_prefix}fc",
         )
-        if draft_weights.context_kv is not None:
+        if self._context_tp2:
+            self.hidden_gather = PreparedAllGather(
+                self.local_projected,
+                self.projected,
+                runtime=embedding_runtime,
+                session=session,
+                coordinator=coordinator,
+                name=f"{name_prefix}hidden_gather",
+            ).functional(session=session)
+
+        context_kv = draft_weights.context_kv
+        if isinstance(context_kv, tuple):
+            if len(context_kv) != cfg.layers * 2:
+                raise ValueError("EXL3 context K/V tuple must contain two projections per layer")
+            self.kv_all_buf = None
+            self.context_kv = None
+            if shared_buffers is not None:
+                self.layer_k_buf = shared_buffers["layer_k_buf"]
+                self.layer_v_buf = shared_buffers["layer_v_buf"]
+            else:
+                self.layer_k_buf = _alloc_zeros(
+                    (self.max_tokens, kv_dim), torch.bfloat16, device, buffers
+                )
+                self.layer_v_buf = _alloc_zeros(
+                    (self.max_tokens, kv_dim), torch.bfloat16, device, buffers
+                )
+            pairs = []
+            for i in range(cfg.layers):
+                kp = _resolve_draft_linear(
+                    context_kv[2 * i],
+                    source=self.normed,
+                    output=self.layer_k_buf,
+                    device=device,
+                    locks=locks,
+                    warmup_tokens=self.max_tokens,
+                    session=session,
+                    name=f"{name_prefix}layer{i}.k_proj",
+                )
+                vp = _resolve_draft_linear(
+                    context_kv[2 * i + 1],
+                    source=self.normed,
+                    output=self.layer_v_buf,
+                    device=device,
+                    locks=locks,
+                    warmup_tokens=self.max_tokens,
+                    session=session,
+                    name=f"{name_prefix}layer{i}.v_proj",
+                )
+                pairs.append((kp, vp))
+            self.layer_kv_projs = tuple(pairs)
+        elif context_kv is not None:
             self.kv_all_buf = (
                 shared_buffers["kv_all_buf"]
                 if shared_buffers is not None
@@ -151,7 +235,7 @@ class PreparedContext:
                 )
             )
             self.context_kv = _resolve_draft_linear(
-                draft_weights.context_kv,
+                context_kv,
                 source=self.normed,
                 output=self.kv_all_buf,
                 device=device,
@@ -170,8 +254,12 @@ class PreparedContext:
                 self.layer_k_buf = shared_buffers["layer_k_buf"]
                 self.layer_v_buf = shared_buffers["layer_v_buf"]
             else:
-                self.layer_k_buf = _alloc_zeros((self.max_tokens, kv_dim), torch.bfloat16, device, buffers)
-                self.layer_v_buf = _alloc_zeros((self.max_tokens, kv_dim), torch.bfloat16, device, buffers)
+                self.layer_k_buf = _alloc_zeros(
+                    (self.max_tokens, kv_dim), torch.bfloat16, device, buffers
+                )
+                self.layer_v_buf = _alloc_zeros(
+                    (self.max_tokens, kv_dim), torch.bfloat16, device, buffers
+                )
             pairs = []
             for i, lw in enumerate(draft_weights.layers):
                 assert lw.k_proj is not None and lw.v_proj is not None
@@ -229,7 +317,7 @@ class PreparedContext:
         """Return contiguous row-sliced views of this context's scratch for a smaller capacity."""
         if not 1 <= tokens <= self.max_tokens:
             raise ValueError(f"PreparedContext slice tokens={tokens} out of range [1, {self.max_tokens}]")
-        return {
+        buffers = {
             "aux_buf": self.aux_buf[:tokens],
             "projected": self.projected[:tokens],
             "normed": self.normed[:tokens],
@@ -237,6 +325,9 @@ class PreparedContext:
             "layer_k_buf": None if self.layer_k_buf is None else self.layer_k_buf[:tokens],
             "layer_v_buf": None if self.layer_v_buf is None else self.layer_v_buf[:tokens],
         }
+        if self.local_projected is not None:
+            buffers["local_projected"] = self.local_projected[:tokens]
+        return buffers
 
     def disposable_tensors(self) -> list[torch.Tensor]:
         if not self._owns_buffers:
@@ -246,6 +337,7 @@ class PreparedContext:
             for t in (
                 self.aux_buf,
                 self.projected,
+                self.local_projected,
                 self.normed,
                 self.kv_all_buf,
                 self.layer_k_buf,
@@ -266,10 +358,13 @@ class PreparedContext:
         if tokens == 0:
             return
         cfg = self.config
-        kv_dim = cfg.kv_heads * cfg.head_dim
+        kv_dim = self.local_kv_dim
         ring = cfg.window
 
-        proj = self.fc(auxiliary, output=self.projected[:tokens])
+        fc_buffer = self.local_projected if self._context_tp2 else self.projected
+        proj = self.fc(auxiliary, output=fc_buffer[:tokens])
+        if self.hidden_gather is not None:
+            proj = self.hidden_gather(fc_buffer[:tokens], output=self.projected[:tokens])
         normed = qwen3_rmsnorm(proj, self.weights.hidden_norm, cfg.eps, out=self.normed[:tokens])
 
         safe_pos = positions.clamp_min(0)
@@ -299,7 +394,7 @@ class PreparedContext:
                     self.k_rings[i],
                     self.v_rings[i],
                     slots,
-                    num_kv_heads=cfg.kv_heads,
+                    num_kv_heads=self.local_kv_heads,
                     head_dim=cfg.head_dim,
                     eps=cfg.eps,
                     ring_size=ring,
@@ -327,7 +422,7 @@ class PreparedContext:
                     self.k_rings[i],
                     self.v_rings[i],
                     slots,
-                    num_kv_heads=cfg.kv_heads,
+                    num_kv_heads=self.local_kv_heads,
                     head_dim=cfg.head_dim,
                     eps=cfg.eps,
                     ring_size=ring,
@@ -354,6 +449,11 @@ class PreparedDraft:
         block_state: dict[str, torch.Tensor] | None = None,
         session=None,
         name_prefix: str = "dflash.draft.",
+        shard=None,
+        coordinator=None,
+        runtime=None,
+        vocabulary_runtime=None,
+        embedding_runtime=None,
     ) -> None:
         if batch < 1 or not (2 <= width <= draft_weights.config.block_size):
             raise ValueError(
@@ -368,25 +468,76 @@ class PreparedDraft:
         self.depth = self.width - 1
         self.valid_vocabulary = int(valid_vocabulary)
         self.device = device
+        self.shard = shard
+        self.coordinator = coordinator
+        self.runtime = runtime
+        self.vocabulary_runtime = vocabulary_runtime
+        self.embedding_runtime = embedding_runtime
         cfg = self.config
         blk = cfg.block_size
         n_blk = self.batch * blk
         n_head = self.batch * self.depth
         h = cfg.hidden
-        inter = cfg.intermediate
-        q_dim = cfg.heads * cfg.head_dim
-        kv_dim = cfg.kv_heads * cfg.head_dim
+        world_size = getattr(shard, "world_size", 1) if shard is not None else 1
+        if world_size not in (1, 2):
+            raise ValueError("DFlash draft layers support world size 1 or 2")
+        self._draft_tp2 = world_size == 2 and runtime is not None
+        if world_size == 2 and not self._draft_tp2:
+            raise ValueError("TP2 draft layers require a local all-reduce runtime")
+        self._draft_io_tp2 = (
+            self._draft_tp2 and embedding_runtime is not None and vocabulary_runtime is not None
+        )
+        if self._draft_tp2 and not self._draft_io_tp2:
+            raise ValueError("TP2 draft requires hidden and vocabulary gather runtimes")
+        if self._draft_tp2:
+            if (
+                h % world_size
+                or cfg.intermediate % world_size
+                or cfg.heads % world_size
+                or cfg.kv_heads % world_size
+            ):
+                raise ValueError("TP2 draft layers require divisible hidden, intermediate, and head counts")
+            if (cfg.heads // world_size) % (cfg.kv_heads // world_size):
+                raise ValueError("TP2 draft layers require a valid local query/key-value GQA ratio")
+        self.local_hidden = h // world_size if self._draft_tp2 else h
+        self.local_intermediate = (
+            cfg.intermediate // world_size if self._draft_tp2 else cfg.intermediate
+        )
+        self.local_query_heads = cfg.heads // world_size if self._draft_tp2 else cfg.heads
+        self.local_kv_heads = cfg.kv_heads // world_size if self._draft_tp2 else cfg.kv_heads
+        self.local_query_dim = self.local_query_heads * cfg.head_dim
+        self.local_kv_dim = self.local_kv_heads * cfg.head_dim
+        inter = self.local_intermediate
+        q_dim = self.local_query_dim
+        kv_dim = self.local_kv_dim
         conv_delta_dim = 2 * cfg.conv_taps * (h // cfg.conv_group)
         self.pages_per_row = (cfg.window + blk + PAGE_TOKENS - 1) // PAGE_TOKENS
+        self._mutable_buffers: list[torch.Tensor] = []
 
         def z(shape: tuple[int, ...], dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
-            return _alloc_zeros(shape, dtype, device, buffers)
+            tensor = _alloc_zeros(shape, dtype, device, buffers)
+            self._mutable_buffers.append(tensor)
+            return tensor
 
         # Mutable per-step scratch tensors (pooled via GraphBufferPool cursor when provided)
         self.draft_tokens_in = z((self.batch, blk), torch.int64)
         self.block_positions = z((n_blk,), torch.int64)
         self.hidden = z((n_blk, h))
         self.normed = z((n_blk, h))
+        self.embedding_local = (
+            z((n_blk, self.local_hidden)) if self._draft_tp2 else None
+        )
+        self.embedding_gather = None
+        if self._draft_io_tp2:
+            assert self.embedding_local is not None
+            self.embedding_gather = PreparedAllGather(
+                self.embedding_local,
+                self.hidden,
+                runtime=embedding_runtime,
+                session=session,
+                coordinator=coordinator,
+                name=f"{name_prefix}embedding_gather",
+            ).functional(session=session)
         self.conv_delta = z((n_blk, conv_delta_dim))
         self.conv_before = z((n_blk, h))
         self.qkv_buf = (
@@ -397,18 +548,19 @@ class PreparedDraft:
         self.q_buf = z((n_blk, q_dim)) if self.qkv_buf is None else None
         self.k_buf = z((n_blk, kv_dim)) if self.qkv_buf is None else None
         self.v_buf = z((n_blk, kv_dim)) if self.qkv_buf is None else None
-        self.q_normed = z((n_blk, cfg.heads, cfg.head_dim))
-        self.k_normed = z((n_blk, cfg.kv_heads, cfg.head_dim))
+        self.q_normed = z((n_blk, self.local_query_heads, cfg.head_dim))
+        self.k_normed = z((n_blk, self.local_kv_heads, cfg.head_dim))
         self.staged_k = z(
-            (self.batch * self.pages_per_row, PAGE_TOKENS, cfg.kv_heads, cfg.head_dim),
+            (self.batch * self.pages_per_row, PAGE_TOKENS, self.local_kv_heads, cfg.head_dim),
             pool.draft_kv_dtype,
         )
         self.staged_v = z(
-            (self.batch * self.pages_per_row, PAGE_TOKENS, cfg.kv_heads, cfg.head_dim),
+            (self.batch * self.pages_per_row, PAGE_TOKENS, self.local_kv_heads, cfg.head_dim),
             pool.draft_kv_dtype,
         )
-        self.attended = z((n_blk, cfg.heads, cfg.head_dim))
+        self.attended = z((n_blk, self.local_query_heads, cfg.head_dim))
         self.attn_out = z((n_blk, h))
+        self.attn_partial = z((n_blk, h)) if self._draft_tp2 else None
         self.mlp_gate_up_buf = (
             z((n_blk, 2 * inter))
             if not isinstance(draft_weights.layers[0].mlp_gate_up, tuple)
@@ -418,10 +570,29 @@ class PreparedDraft:
         self.mlp_up_buf = z((n_blk, inter)) if self.mlp_gate_up_buf is None else None
         self.mlp_act = z((n_blk, inter))
         self.mlp_out = z((n_blk, h))
+        self.mlp_partial = z((n_blk, h)) if self._draft_tp2 else None
 
         self.head_hidden = z((n_head, h))
         head_out_cols = getattr(head_linear, "out_features", self.valid_vocabulary)
-        self.draft_logits = z((n_head, head_out_cols))
+        gathered_head_cols = head_out_cols * world_size if self._draft_io_tp2 else head_out_cols
+        self.draft_logits_local = z((n_head, head_out_cols)) if self._draft_io_tp2 else None
+        self.draft_logits = z((n_head, gathered_head_cols))
+        self.vocabulary_gather = None
+        if self._draft_io_tp2:
+            assert self.draft_logits_local is not None
+            max_rows = getattr(vocabulary_runtime, "max_batch_size", None)
+            if max_rows is not None and n_head > int(max_rows):
+                raise ValueError(
+                    f"TP2 draft vocabulary gather rows={n_head} exceed runtime capacity={int(max_rows)}"
+                )
+            self.vocabulary_gather = PreparedAllGather(
+                self.draft_logits_local,
+                self.draft_logits,
+                runtime=vocabulary_runtime,
+                session=session,
+                coordinator=coordinator,
+                name=f"{name_prefix}lm_head.vocabulary_gather",
+            ).functional(session=session)
         self.shortlist_vals = z((self.batch, self.depth, cfg.selector_top_k), torch.float32)
         self.shortlist_ids = z((self.batch, self.depth, cfg.selector_top_k), torch.int64)
         self.selector_feat = z((n_head, cfg.selector_rank))
@@ -465,8 +636,8 @@ class PreparedDraft:
 
         # Shared non-causal SWA-2048 FlashInfer FA2 operator across all 5 draft layers
         self.fa2 = FlashInferFA2PagedAttention(
-            num_qo_heads=cfg.heads,
-            num_kv_heads=cfg.kv_heads,
+            num_qo_heads=self.local_query_heads,
+            num_kv_heads=self.local_kv_heads,
             head_dim_qk=cfg.head_dim,
             head_dim_vo=cfg.head_dim,
             page_size=PAGE_TOKENS,
@@ -482,8 +653,10 @@ class PreparedDraft:
             window_left=cfg.window - 1,
         )
 
-        # Prepare per-layer projections
+        # Prepare per-layer projections and their fixed-shape reductions.
         self.layer_ops = []
+        self.attention_reductions = []
+        self.mlp_reductions = []
         for i, lw in enumerate(draft_weights.layers):
             att_conv_proj = _resolve_draft_dense(lw.attention_conv.kernel_projection)
             mlp_conv_proj = _resolve_draft_dense(lw.mlp_conv.kernel_projection)
@@ -516,10 +689,22 @@ class PreparedDraft:
                         warmup_tokens=n_blk, session=session, name=f"{name_prefix}layer{i}.v_proj",
                     ),
                 )
+            attn_output_target = self.attn_partial if self._draft_tp2 else self.attn_out
+            attention_reduction = None
+            if self._draft_tp2:
+                assert self.attn_partial is not None
+                attention_reduction = PreparedAllReduce(
+                    self.attn_partial,
+                    self.attn_out,
+                    runtime=runtime,
+                    session=session,
+                    coordinator=coordinator,
+                    name=f"{name_prefix}layer{i}.self_attn.output_reduce",
+                ).functional(session=session)
             o_op = _resolve_draft_linear(
                 lw.o_proj,
                 source=self.attended.view(n_blk, q_dim),
-                output=self.attn_out,
+                output=attn_output_target,
                 device=device,
                 locks=locks,
                 warmup_tokens=n_blk,
@@ -551,10 +736,22 @@ class PreparedDraft:
                         warmup_tokens=n_blk, session=session, name=f"{name_prefix}layer{i}.up_proj",
                     ),
                 )
+            mlp_output_target = self.mlp_partial if self._draft_tp2 else self.mlp_out
+            mlp_reduction = None
+            if self._draft_tp2:
+                assert self.mlp_partial is not None
+                mlp_reduction = PreparedAllReduce(
+                    self.mlp_partial,
+                    self.mlp_out,
+                    runtime=runtime,
+                    session=session,
+                    coordinator=coordinator,
+                    name=f"{name_prefix}layer{i}.mlp.down_reduce",
+                ).functional(session=session)
             down_op = _resolve_draft_linear(
                 lw.mlp_down,
                 source=self.mlp_act,
-                output=self.mlp_out,
+                output=mlp_output_target,
                 device=device,
                 locks=locks,
                 warmup_tokens=n_blk,
@@ -562,11 +759,13 @@ class PreparedDraft:
                 name=f"{name_prefix}layer{i}.down_proj",
             )
             self.layer_ops.append((att_conv_proj, qkv_op, o_op, mlp_conv_proj, gu_op, down_op))
+            self.attention_reductions.append(attention_reduction)
+            self.mlp_reductions.append(mlp_reduction)
 
         self.head_op = _resolve_draft_linear(
             head_linear,
             source=self.head_hidden,
-            output=self.draft_logits,
+            output=self.draft_logits_local if self._draft_io_tp2 else self.draft_logits,
             device=device,
             locks=locks,
             warmup_tokens=n_head,
@@ -578,6 +777,27 @@ class PreparedDraft:
             "predecessor": draft_weights.selector.predecessor_codebook,
             "successor": draft_weights.selector.successor_codebook,
         }
+
+    def disposable_tensors(self) -> list[torch.Tensor]:
+        """Return every mutable draft buffer allocated by this prepared draft."""
+        return list(self._mutable_buffers)
+
+    def _select_shortlist(self, raw_logits: torch.Tensor) -> torch.Tensor:
+        """Gather raw rank logits when needed and apply the public valid-vocabulary top-k."""
+        if self.vocabulary_gather is not None:
+            assert self.draft_logits_local is not None
+            # Shortlist the raw padded logits by valid vocabulary, without target softcapping.
+            raw_logits = self.vocabulary_gather(
+                self.draft_logits_local, output=self.draft_logits
+            )
+        shortlist_topk(
+            raw_logits,
+            k=self.config.selector_top_k,
+            valid_vocab=self.valid_vocabulary,
+            out_values=self.shortlist_vals.view(-1, self.config.selector_top_k),
+            out_indices=self.shortlist_ids.view(-1, self.config.selector_top_k),
+        )
+        return raw_logits
 
     def propose(
         self,
@@ -599,8 +819,8 @@ class PreparedDraft:
         blk = cfg.block_size
         b = self.batch
         n_blk = b * blk
-        q_dim = cfg.heads * cfg.head_dim
-        kv_dim = cfg.kv_heads * cfg.head_dim
+        q_dim = self.local_query_dim
+        kv_dim = self.local_kv_dim
 
         # 1. Build 16-token block inputs: [pending_token, mask_token_id, ..., mask_token_id]
         self.draft_tokens_in.fill_(cfg.mask_token_id)
@@ -611,7 +831,13 @@ class PreparedDraft:
         )
         self.draft_tokens_in[:, 0].copy_(safe_pending)
         flat_ids = self.draft_tokens_in.view(-1)
-        torch.index_select(self.embedding, 0, flat_ids, out=self.hidden)
+        if self.embedding_gather is not None:
+            # Gather hidden-column shards before replicated norm and convolution layers.
+            assert self.embedding_local is not None
+            torch.index_select(self.embedding, 0, flat_ids, out=self.embedding_local)
+            self.embedding_gather(self.embedding_local, output=self.hidden)
+        else:
+            torch.index_select(self.embedding, 0, flat_ids, out=self.hidden)
 
         # Block positions: safe_history_starts[req] + (0 .. 15); inactive rows clamp to 0 so FA2 reads valid page-0 slots.
         safe_history_starts = torch.where(active, history_starts.clamp_min(0), 0)
@@ -662,8 +888,8 @@ class PreparedDraft:
                 sin,
                 self.q_normed,
                 self.k_normed,
-                num_q_heads=cfg.heads,
-                num_kv_heads=cfg.kv_heads,
+                num_q_heads=self.local_query_heads,
+                num_kv_heads=self.local_kv_heads,
                 head_dim=cfg.head_dim,
                 eps=cfg.eps,
             )
@@ -672,7 +898,7 @@ class PreparedDraft:
                 self.k_rings[i],
                 self.v_rings[i],
                 self.k_normed,
-                v_in.reshape(n_blk, cfg.kv_heads, cfg.head_dim),
+                v_in.reshape(n_blk, self.local_kv_heads, cfg.head_dim),
                 safe_state_rows,
                 safe_history_starts,
                 self.block_req_ids,
@@ -694,10 +920,18 @@ class PreparedDraft:
                 self.attended,
                 already_planned=(i > 0),
             )
-            o_op(self.attended.view(n_blk, q_dim), output=self.attn_out)
+            attn_out = o_op(
+                self.attended.view(n_blk, q_dim),
+                output=self.attn_partial if self._draft_tp2 else self.attn_out,
+            )
+            if self.attention_reductions[i] is not None:
+                assert self.attn_partial is not None
+                attn_out = self.attention_reductions[i](
+                    self.attn_partial, output=self.attn_out
+                )
 
             grouped_conv_residual_norm(
-                self.attn_out,
+                attn_out,
                 delta,
                 lw.attention_conv.base_kernel,
                 self.hidden,
@@ -731,11 +965,17 @@ class PreparedDraft:
                 gate = gu_op[0](self.conv_before, output=self.mlp_gate_buf)
                 up = gu_op[1](self.conv_before, output=self.mlp_up_buf)
             fused_silu_mul(gate, up, self.mlp_act)
-            down_op(self.mlp_act, output=self.mlp_out)
+            mlp_out = down_op(
+                self.mlp_act,
+                output=self.mlp_partial if self._draft_tp2 else self.mlp_out,
+            )
+            if self.mlp_reductions[i] is not None:
+                assert self.mlp_partial is not None
+                mlp_out = self.mlp_reductions[i](self.mlp_partial, output=self.mlp_out)
 
             if i + 1 < cfg.layers:
                 grouped_conv_residual_norm(
-                    self.mlp_out,
+                    mlp_out,
                     mlp_delta,
                     lw.mlp_conv.base_kernel,
                     self.hidden,
@@ -750,7 +990,7 @@ class PreparedDraft:
                 )
             else:
                 grouped_conv_residual_norm(
-                    self.mlp_out,
+                    mlp_out,
                     mlp_delta,
                     lw.mlp_conv.base_kernel,
                     self.hidden,
@@ -765,14 +1005,11 @@ class PreparedDraft:
                 )
 
         # 3. Unsoftcapped raw target lm_head + top-16 shortlist + selector projection + fused walk
-        raw_logits = self.head_op(self.head_hidden, output=self.draft_logits)
-        shortlist_topk(
-            raw_logits,
-            k=cfg.selector_top_k,
-            valid_vocab=self.valid_vocabulary,
-            out_values=self.shortlist_vals.view(-1, cfg.selector_top_k),
-            out_indices=self.shortlist_ids.view(-1, cfg.selector_top_k),
+        raw_logits = self.head_op(
+            self.head_hidden,
+            output=self.draft_logits_local if self._draft_io_tp2 else self.draft_logits,
         )
+        self._select_shortlist(raw_logits)
         feat = self.selector_proj(self.head_hidden, output=self.selector_feat).view(b, self.depth, cfg.selector_rank)
         fused_selector_draft_walk(
             self.selector_weights_dict,
@@ -814,6 +1051,11 @@ class DFlashRoundContext:
     locks: torch.Tensor | None
     session: object | None
     grammar_delivery: object | None = None
+    shard: object | None = None
+    coordinator: object | None = None
+    runtime: object | None = None
+    vocabulary_runtime: object | None = None
+    embedding_runtime: object | None = None
 
 
 class PreparedDFlashRound:
@@ -840,15 +1082,24 @@ class PreparedDFlashRound:
         self.batch = int(batch)
         self.width = int(width)
         self.packed_tokens = int(packed_tokens)
+        if isinstance(context_absorber, PreparedContext):
+            for field in ("shard", "coordinator", "runtime", "vocabulary_runtime", "embedding_runtime"):
+                if getattr(context_absorber, field, None) is not getattr(ctx, field, None):
+                    raise ValueError("DFlash round context and absorber runtime handles must match")
+            if context_absorber.max_tokens < self.packed_tokens:
+                raise ValueError("DFlash context capacity is smaller than packed verify rows")
         device = ctx.inputs.row_slot_ids.device
         vocab = int(ctx.requests.vocab_size)
         blocks = int(ctx.inputs.page_tables.shape[1])
         self.device = device
         self.vocab = vocab
         self.blocks = blocks
+        self._mutable_buffers: list[torch.Tensor] = []
 
         def z(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
-            return _alloc_zeros(shape, dtype, device, buffers)
+            tensor = _alloc_zeros(shape, dtype, device, buffers)
+            self._mutable_buffers.append(tensor)
+            return tensor
 
         self.candidates = z((self.batch, self.width), torch.int64)
         self.packed_ids = z((self.packed_tokens,), torch.int64)
@@ -915,6 +1166,11 @@ class PreparedDFlashRound:
                 block_state=block_state,
                 session=ctx.session,
                 name_prefix=f"{name_prefix}draft.",
+                shard=ctx.shard,
+                coordinator=ctx.coordinator,
+                runtime=ctx.runtime,
+                vocabulary_runtime=ctx.vocabulary_runtime,
+                embedding_runtime=ctx.embedding_runtime,
             )
         else:
             self.draft = None
@@ -974,7 +1230,11 @@ class PreparedDFlashRound:
             buffers.join(draft_cursor, verify_cursor)
 
     def disposable_tensors(self) -> list[torch.Tensor]:
-        tensors: list[torch.Tensor] = []
+        tensors: list[torch.Tensor] = list(self._mutable_buffers)
+        if self.draft is not None:
+            disposable = getattr(self.draft, "disposable_tensors", None)
+            if disposable is not None:
+                tensors.extend(disposable())
         if self.target_dist.library_scratch is not None:
             tensors.extend(self.target_dist.library_scratch)
         norm = getattr(self.target_dist, "normalization", None)
