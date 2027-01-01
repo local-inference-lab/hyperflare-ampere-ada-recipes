@@ -31,6 +31,7 @@ def _sample_exl3_config(*, codebook: str = "mul1") -> dict:
             "bits": 2.6,
             "head_bits": 5.0,
             "codebook": codebook,
+            "vision_bits": 6,
         },
         "text_config": {
             "model_type": "muse_glimmer_text",
