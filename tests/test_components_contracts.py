@@ -168,6 +168,146 @@ def test_fa2_config_validation():
         validate_fa2_attention_config(valid, paged=True, capability=(12, 0))
 
 
+def _small_paged_storage():
+    import torch
+    from ignition.components.state import StateLayout
+    from hyperflare_ampere_ada_recipes.components.paged_runtime import PagedStateStorage
+
+    layout = StateLayout.from_specs(
+        (
+            ("last_hidden", (1,), torch.bfloat16),
+            ("consumed_tokens", (1,), torch.int64),
+        )
+    )
+    return PagedStateStorage.allocate(
+        layout,
+        (("layer0.key", (1,)), ("layer0.value", (1,))),
+        slots=2,
+        pages=1,
+        device="cpu",
+    )
+
+
+def _prefill_batch(validate_prefill):
+    import torch
+    from ignition.components.sampling import DeviceRequestState, RUNNING
+    from hyperflare_ampere_ada_recipes.components.paged_runtime import (
+        BatchInputs,
+        Metadata,
+        PreparedBatch,
+    )
+
+    pool = _small_paged_storage()
+    requests = DeviceRequestState.allocate("cpu", vocab_size=1000, capacity=1)
+    inputs = BatchInputs.allocate(tokens=4, blocks=1, device="cpu", capacity=1)
+    metadata = Metadata.allocate(tokens=4, rows=1, blocks=1, device="cpu")
+    batch = PreparedBatch(
+        inputs,
+        requests,
+        metadata,
+        mode="prefill",
+        pool=pool,
+        page_tokens=4,
+        validate_prefill=validate_prefill,
+    )
+    requests.generation[0] = 3
+    requests.status[0] = RUNNING
+    requests.consumed_tokens[0] = 0
+    requests.pending_token[0] = -1
+    inputs.row_slot_ids[0] = 0
+    inputs.row_generations[0] = 3
+    inputs.live_rows[0] = 1
+    inputs.request_state_rows[0, 0] = 1
+    inputs.query_lengths[0] = 2
+    inputs.page_tables[0].copy_(torch.tensor([0], dtype=torch.int32))
+    inputs.token_ids.copy_(torch.tensor([11, 22, 33, 44], dtype=torch.int64))
+    return batch, requests, inputs
+
+
+def test_prepared_batch_prefill_validation_hook_rejects():
+    import torch
+    from ignition.components.sampling import ERROR
+    from hyperflare_ampere_ada_recipes.components.paged_runtime import BATCH_VALIDATION_ERROR
+
+    seen = []
+
+    def reject(tokens, lengths):
+        seen.append((tokens.clone(), lengths.clone()))
+        return torch.tensor(False)
+
+    batch, requests, inputs = _prefill_batch(reject)
+    metadata = batch.begin()
+    assert requests.status[0].item() == ERROR
+    assert requests.error_code[0].item() == BATCH_VALIDATION_ERROR
+    assert metadata.lengths.tolist() == [0]
+    assert len(seen) == 1
+    assert seen[0][0].tolist() == inputs.token_ids.tolist()
+    assert seen[0][1].tolist() == [2]
+
+
+def test_prepared_batch_prefill_validation_hook_none_preserves_batch():
+    from ignition.components.sampling import RUNNING
+
+    batch, requests, _ = _prefill_batch(None)
+    metadata = batch.begin()
+    assert requests.status[0].item() == RUNNING
+    assert metadata.lengths.tolist() == [2]
+
+
+def test_prepared_batch_rejects_prefill_hook_for_decode():
+    from ignition.components.sampling import DeviceRequestState
+    from hyperflare_ampere_ada_recipes.components.paged_runtime import (
+        BatchInputs,
+        Metadata,
+        PreparedBatch,
+    )
+
+    pool = _small_paged_storage()
+    requests = DeviceRequestState.allocate("cpu", vocab_size=1000, capacity=1)
+    inputs = BatchInputs.allocate(tokens=1, blocks=1, device="cpu", capacity=1)
+    metadata = Metadata.allocate(tokens=1, rows=1, blocks=1, device="cpu")
+    with pytest.raises(ValueError, match="prefill"):
+        PreparedBatch(
+            inputs,
+            requests,
+            metadata,
+            mode="decode",
+            pool=pool,
+            page_tokens=4,
+            validate_prefill=lambda tokens, lengths: True,
+        )
+
+
+def test_prepared_batch_prefill_validation_hook_accepts_valid_batch():
+    import torch
+    from ignition.components.sampling import RUNNING
+
+    batch, requests, _ = _prefill_batch(lambda tokens, lengths: torch.tensor(True))
+    metadata = batch.begin()
+    assert requests.status[0].item() == RUNNING
+    assert metadata.lengths.tolist() == [2]
+
+
+def test_prepared_batch_prefill_validation_hook_preserves_builtin_validation():
+    import torch
+    from ignition.components.sampling import ERROR
+    from hyperflare_ampere_ada_recipes.components.paged_runtime import BATCH_VALIDATION_ERROR
+
+    seen = []
+
+    def accept(tokens, lengths):
+        seen.append(lengths.clone())
+        return torch.tensor(True)
+
+    batch, requests, inputs = _prefill_batch(accept)
+    inputs.query_lengths[0] = -1
+    metadata = batch.begin()
+    assert requests.status[0].item() == ERROR
+    assert requests.error_code[0].item() == BATCH_VALIDATION_ERROR
+    assert metadata.lengths.tolist() == [0]
+    assert seen[0].tolist() == [0]
+
+
 def test_fa2_paged_plan_reference_handles_inactive_rows_and_split_kv():
     from hyperflare_ampere_ada_recipes.components.flashinfer_attention import (
         compute_fa2_paged_plan_reference,

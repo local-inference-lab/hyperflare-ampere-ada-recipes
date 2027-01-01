@@ -282,7 +282,13 @@ class Metadata:
 
 
 class PreparedBatch:
-    """Single-GPU Helios batch validator and metadata unpacker for prefill and decode."""
+    """Single-GPU Helios batch validator and metadata unpacker for prefill and decode.
+
+    The optional ``validate_prefill`` hook receives the full
+    ``inp.token_ids[: self.tokens]`` slice, which can include padding beyond
+    ``nonneg_lengths[0]``, and the clamped query lengths. Callers must use
+    ``lengths`` to slice tokens before token-dependent validation.
+    """
 
     def __init__(
         self,
@@ -293,9 +299,12 @@ class PreparedBatch:
         mode: str,
         pool: PagedStateStorage,
         page_tokens: int | None = None,
+        validate_prefill: Callable | None = None,
     ) -> None:
         if mode not in ("prefill", "decode"):
             raise ValueError(f"PreparedBatch requires mode 'prefill' or 'decode', got {mode!r}")
+        if validate_prefill is not None and mode != "prefill":
+            raise ValueError("PreparedBatch validate_prefill requires mode 'prefill'")
         resolved_page_tokens = (
             getattr(pool, "page_tokens", DEFAULT_PAGE_TOKENS) if page_tokens is None else page_tokens
         )
@@ -307,6 +316,7 @@ class PreparedBatch:
         self.mode = mode
         self.pool = pool
         self.page_tokens = resolved_page_tokens
+        self.validate_prefill = validate_prefill
         self.rows = int(metadata.starts.numel())
         self.tokens = int(metadata.token_ids.numel())
         self.capacity = int(requests.capacity)
@@ -371,6 +381,8 @@ class PreparedBatch:
             tokens = inp.token_ids[: self.tokens]
             token_invalid = ((tokens < 0) | (tokens >= r.vocab_size)) & (tok_ids < nonneg_lengths[0])
             valid = valid & (pending < 0) & (~token_invalid.any())
+            if self.validate_prefill is not None:
+                valid = valid & self.validate_prefill(tokens, nonneg_lengths)
 
         bad = present & (~valid)
         _mark_slot_errors(r, slots, bad, BATCH_VALIDATION_ERROR)
